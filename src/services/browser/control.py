@@ -74,6 +74,8 @@ class PageController:
     def __init__(self, context: Any) -> None:
         self._context = context
         self._current: Any = None
+        self._frame: Any = None
+        self._dialog_handler: Any = None
 
     # --- page selection ---------------------------------------------------
 
@@ -90,8 +92,26 @@ class PageController:
         self._current = await self._context.new_page()
         return self._current
 
+    async def _root(self) -> Any:
+        """Page or switched frame for locator-based actions."""
+        page = await self._page()
+        if self._frame is not None:
+            try:
+                if self._frame.is_detached():
+                    self._frame = None
+                else:
+                    return self._frame
+            except Exception:
+                self._frame = None
+        return page
+
     async def _describe(self, page: Any) -> dict[str, Any]:
-        return {"url": page.url, "title": await page.title()}
+        title = ""
+        try:
+            title = await page.title()
+        except Exception:
+            title = ""
+        return {"url": getattr(page, "url", "") or "", "title": title}
 
     # --- actions ----------------------------------------------------------
 
@@ -105,23 +125,62 @@ class PageController:
         await page.go_back()
         return await self._describe(page)
 
+    async def forward(self) -> dict[str, Any]:
+        page = await self._page()
+        await page.go_forward()
+        return await self._describe(page)
+
+    async def reload(self, wait_until: str = "load") -> dict[str, Any]:
+        page = await self._page()
+        await page.reload(wait_until=wait_until)
+        return await self._describe(page)
+
     async def snapshot(self, max_chars: int = MAX_TEXT) -> dict[str, Any]:
         """Accessibility tree of the page: roles, names and text, compact."""
-        page = await self._page()
-        aria = await page.locator("body").aria_snapshot()
+        root = await self._root()
+        aria = await root.locator("body").aria_snapshot()
         aria, truncated = _truncate(aria, max_chars)
-        return {**await self._describe(page), "snapshot": aria, "truncated": truncated}
+        return {**await self._describe(await self._page()), "snapshot": aria, "truncated": truncated}
 
-    async def text(self, selector: str = "body", max_chars: int = MAX_TEXT) -> dict[str, Any]:
-        page = await self._page()
-        content = await page.locator(selector).first.inner_text()
+    async def text(
+        self,
+        selector: str = "body",
+        max_chars: int = MAX_TEXT,
+        multiple: bool = False,
+    ) -> dict[str, Any]:
+        root = await self._root()
+        loc = root.locator(selector)
+        if multiple:
+            count = await loc.count()
+            values: list[str] = []
+            for index in range(min(count, 500)):
+                content = await loc.nth(index).inner_text()
+                content, _ = _truncate(content, max_chars)
+                values.append(content)
+            return {"texts": values, "text": values[0] if values else "", "count": len(values), "multiple": True}
+        content = await loc.first.inner_text()
         content, truncated = _truncate(content, max_chars)
-        return {"text": content, "truncated": truncated}
+        return {"text": content, "truncated": truncated, "multiple": False}
 
-    async def click(self, selector: str, timeout: int = 10_000) -> dict[str, Any]:
-        page = await self._page()
-        await page.locator(selector).first.click(timeout=timeout)
-        return await self._describe(page)
+    async def click(
+        self,
+        selector: str,
+        timeout: int = 10_000,
+        button: str = "left",
+        click_count: int = 1,
+        delay: int = 0,
+    ) -> dict[str, Any]:
+        root = await self._root()
+        btn = button if button in ("left", "right", "middle") else "left"
+        count = max(1, min(int(click_count), 5))
+        pause = max(0, min(int(delay), 5_000))
+        await root.locator(selector).first.click(
+            timeout=timeout,
+            button=btn,
+            click_count=count,
+            delay=pause,
+        )
+        return await self._describe(await self._page())
 
     async def type(
         self,
@@ -130,21 +189,26 @@ class PageController:
         submit: bool = False,
         clear: bool = True,
         timeout: int = 10_000,
+        delay: int = 0,
     ) -> dict[str, Any]:
-        page = await self._page()
-        field = page.locator(selector).first
-        if clear:
+        root = await self._root()
+        field = root.locator(selector).first
+        typing_delay = max(0, min(int(delay), 2_000))
+        if clear and typing_delay <= 0:
             await field.fill(text, timeout=timeout)
         else:
-            await field.press_sequentially(text, timeout=timeout)
+            if clear:
+                await field.fill("", timeout=timeout)
+            await field.press_sequentially(text, timeout=timeout, delay=typing_delay)
         if submit:
             await field.press("Enter")
-        return await self._describe(page)
+        return await self._describe(await self._page())
 
     async def press(self, key: str, selector: str | None = None) -> dict[str, Any]:
         page = await self._page()
+        root = await self._root()
         if selector:
-            await page.locator(selector).first.press(key)
+            await root.locator(selector).first.press(key)
         else:
             await page.keyboard.press(key)
         return await self._describe(page)
@@ -162,9 +226,191 @@ class PageController:
         return await self._describe(page)
 
     async def wait_for(self, selector: str, timeout: int = 15_000) -> dict[str, Any]:
+        root = await self._root()
+        await root.locator(selector).first.wait_for(timeout=timeout)
+        return await self._describe(await self._page())
+
+    async def hover(self, selector: str, timeout: int = 10_000) -> dict[str, Any]:
+        root = await self._root()
+        await root.locator(selector).first.hover(timeout=timeout)
+        return await self._describe(await self._page())
+
+    async def scroll(
+        self,
+        selector: str | None = None,
+        delta_x: float = 0,
+        delta_y: float = 0,
+        x: float | None = None,
+        y: float | None = None,
+    ) -> dict[str, Any]:
         page = await self._page()
-        await page.locator(selector).first.wait_for(timeout=timeout)
+        if selector:
+            root = await self._root()
+            await root.locator(selector).first.scroll_into_view_if_needed()
+        else:
+            if x is not None and y is not None:
+                await page.mouse.move(x, y)
+            await page.mouse.wheel(delta_x, delta_y)
         return await self._describe(page)
+
+    async def attribute(
+        self,
+        selector: str,
+        name: str,
+        timeout: int = 10_000,
+        multiple: bool = False,
+    ) -> dict[str, Any]:
+        root = await self._root()
+        loc = root.locator(selector)
+        if multiple:
+            count = await loc.count()
+            values: list[str | None] = []
+            for index in range(min(count, 500)):
+                values.append(await loc.nth(index).get_attribute(name, timeout=timeout))
+            return {"name": name, "values": values, "value": values[0] if values else None, "count": len(values), "multiple": True}
+        value = await loc.first.get_attribute(name, timeout=timeout)
+        return {"name": name, "value": value, "multiple": False}
+
+    async def cookies_get(self, urls: list[str] | None = None) -> dict[str, Any]:
+        if urls:
+            cookies = await self._context.cookies(urls)
+        else:
+            cookies = await self._context.cookies()
+        return {"cookies": cookies, "count": len(cookies)}
+
+    async def cookies_set(self, cookies: list[dict[str, Any]]) -> dict[str, Any]:
+        if not isinstance(cookies, list) or not cookies:
+            raise ControlError("cookies must be a non-empty list")
+        await self._context.add_cookies(cookies)
+        return {"count": len(cookies)}
+
+    async def switch_frame(
+        self,
+        selector: str | None = None,
+        name: str | None = None,
+        url: str | None = None,
+    ) -> dict[str, Any]:
+        page = await self._page()
+        if not selector and not name and not url:
+            self._frame = None
+            return {**await self._describe(page), "frame": "main"}
+        frame = None
+        if selector:
+            handle = await page.locator(selector).first.element_handle()
+            if handle is None:
+                raise ControlError(f"Frame element not found: {selector}")
+            frame = await handle.content_frame()
+            if frame is None:
+                raise ControlError(f"Element is not a frame: {selector}")
+        else:
+            frame = page.frame(name=name, url=url)
+            if frame is None:
+                raise ControlError("Frame not found")
+        self._frame = frame
+        return {"frame": "selected", "url": getattr(frame, "url", "") or ""}
+
+    async def handle_dialog(
+        self,
+        accept: bool = True,
+        prompt_text: str = "",
+        timeout: int = 0,
+    ) -> dict[str, Any]:
+        """Arm a one-shot dialog handler, or wait for the next dialog if timeout > 0."""
+        page = await self._page()
+        if self._dialog_handler is not None:
+            try:
+                page.remove_listener("dialog", self._dialog_handler)
+            except Exception:
+                pass
+            self._dialog_handler = None
+
+        if timeout and timeout > 0:
+            dialog = await page.wait_for_event("dialog", timeout=timeout)
+            message = dialog.message
+            dtype = dialog.type
+            if accept:
+                await dialog.accept(prompt_text or None)
+            else:
+                await dialog.dismiss()
+            return {"accepted": accept, "message": message, "type": dtype, "mode": "wait"}
+
+        async def on_dialog(dialog: Any) -> None:
+            if accept:
+                await dialog.accept(prompt_text or None)
+            else:
+                await dialog.dismiss()
+
+        page.once("dialog", on_dialog)
+        self._dialog_handler = on_dialog
+        return {"armed": True, "accept": accept, "mode": "arm"}
+
+    async def zoom(self, factor: float = 1.0) -> dict[str, Any]:
+        if not (0.25 <= float(factor) <= 5.0):
+            raise ControlError("zoom factor must be between 0.25 and 5")
+        page = await self._page()
+        await page.evaluate("(f) => { document.body.style.zoom = String(f); }", float(factor))
+        return {**await self._describe(page), "zoom": float(factor)}
+
+    async def mouse_move(self, x: float, y: float, steps: int = 1) -> dict[str, Any]:
+        page = await self._page()
+        await page.mouse.move(x, y, steps=max(1, int(steps)))
+        return {**await self._describe(page), "x": x, "y": y}
+
+    async def elements(
+        self,
+        selector: str,
+        timeout: int = 10_000,
+        max_count: int = 500,
+        loop_id: str | None = None,
+        reverse: bool = False,
+    ) -> dict[str, Any]:
+        """List matching elements and optionally tag them for live loop selectors.
+
+        When ``loop_id`` is set, each element gets ``fox-loop="<loop_id>--<i>"`` and the
+        returned ``selector`` is ``[fox-loop="…"]`` so workflow steps can click/type the
+        current iteration target.
+        """
+        root = await self._root()
+        loc = root.locator(selector)
+        count = await loc.count()
+        limit = max(0, min(int(max_count), 2000, count))
+        order = list(range(limit))
+        if reverse:
+            order.reverse()
+        safe_loop = re.sub(r"[^a-zA-Z0-9_-]", "", str(loop_id or "loop"))[:40] or "loop"
+        items: list[dict[str, Any]] = []
+        per_timeout = max(100, min(int(timeout), 5000))
+        for seq, index in enumerate(order):
+            el = loc.nth(index)
+            tag = f"{safe_loop}--{seq}"
+            try:
+                await el.evaluate("(node, value) => node.setAttribute('fox-loop', value)", tag)
+                css_selector = f'[fox-loop="{tag}"]'
+            except Exception:
+                # Fallback: Playwright nth chaining still targets the live node.
+                css_selector = f"{selector} >> nth={index}"
+            text = ""
+            try:
+                text = (await el.inner_text(timeout=per_timeout))[:500]
+            except Exception:
+                try:
+                    text = (await el.text_content(timeout=per_timeout) or "")[:500]
+                except Exception:
+                    text = ""
+            items.append(
+                {
+                    "index": index,
+                    "text": text,
+                    "selector": css_selector,
+                    "loopTag": tag,
+                }
+            )
+        return {
+            "count": count,
+            "elements": items,
+            "returned": len(items),
+            "loopId": safe_loop,
+        }
 
     async def screenshot(self, full_page: bool = False) -> dict[str, Any]:
         page = await self._page()
@@ -181,6 +427,50 @@ class PageController:
     async def evaluate(self, script: str) -> dict[str, Any]:
         page = await self._page()
         return {"result": await page.evaluate(script)}
+
+    async def emulate(self, model: str = "iPhone 11") -> dict[str, Any]:
+        """Set viewport to a named device preset (best-effort mobile emulation)."""
+        presets = {
+            "iPhone 11": {"width": 414, "height": 896, "is_mobile": True},
+            "iPhone 12": {"width": 390, "height": 844, "is_mobile": True},
+            "iPhone 14": {"width": 390, "height": 844, "is_mobile": True},
+            "Pixel 5": {"width": 393, "height": 851, "is_mobile": True},
+            "iPad": {"width": 768, "height": 1024, "is_mobile": True},
+            "Desktop 1280": {"width": 1280, "height": 720, "is_mobile": False},
+            "Desktop 1920": {"width": 1920, "height": 1080, "is_mobile": False},
+        }
+        vp = presets.get(model) or presets["Desktop 1280"]
+        page = await self._page()
+        await page.set_viewport_size({"width": vp["width"], "height": vp["height"]})
+        return {"model": model if model in presets else "Desktop 1280", **vp}
+
+    async def network_toggle(self, offline: bool = False) -> dict[str, Any]:
+        await self._context.set_offline(bool(offline))
+        return {"offline": bool(offline)}
+
+    async def wait_load(
+        self,
+        wait_until: str = "load",
+        timeout: int = 30_000,
+    ) -> dict[str, Any]:
+        page = await self._page()
+        state = wait_until if wait_until in ("load", "domcontentloaded", "networkidle") else "load"
+        await page.wait_for_load_state(state, timeout=timeout)
+        return await self._describe(page)
+
+    async def window_state(self, state: str = "maximized") -> dict[str, Any]:
+        """Best-effort window/viewport state (Playwright has no OS minimize)."""
+        page = await self._page()
+        mode = state if state in ("maximized", "minimized", "normal", "fullscreen") else "maximized"
+        sizes = {
+            "maximized": (1920, 1080),
+            "fullscreen": (1920, 1080),
+            "normal": (1280, 800),
+            "minimized": (400, 300),
+        }
+        w, h = sizes[mode]
+        await page.set_viewport_size({"width": w, "height": h})
+        return {"state": mode, "width": w, "height": h}
 
     async def tabs(self) -> dict[str, Any]:
         current = await self._page()
@@ -220,6 +510,8 @@ class PageController:
     ACTIONS = (
         "navigate",
         "back",
+        "forward",
+        "reload",
         "snapshot",
         "text",
         "click",
@@ -228,8 +520,22 @@ class PageController:
         "click_at",
         "keyboard_type",
         "wait_for",
+        "hover",
+        "scroll",
+        "attribute",
+        "cookies_get",
+        "cookies_set",
+        "switch_frame",
+        "handle_dialog",
+        "zoom",
+        "mouse_move",
+        "elements",
         "screenshot",
         "evaluate",
+        "emulate",
+        "network_toggle",
+        "wait_load",
+        "window_state",
         "tabs",
         "tab_new",
         "tab_select",

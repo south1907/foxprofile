@@ -99,6 +99,182 @@ def test_tabs_select_and_close():
         run(c.dispatch("tab_select", {"index": 5}))
 
 
+class RichFakePage(FakePage):
+    def __init__(self, url="about:blank"):
+        super().__init__(url)
+        self.history = [url]
+        self.history_index = 0
+        self.zoomed = None
+        self.mouse_pos = None
+        self.events = {}
+        self.keyboard = type("K", (), {"press": self._press, "type": self._type})()
+        self.mouse = type(
+            "M",
+            (),
+            {
+                "click": self._click,
+                "move": self._move,
+                "wheel": self._wheel,
+            },
+        )()
+        self._wheel_calls = []
+        self._press_calls = []
+        self._type_calls = []
+
+    async def _press(self, key):
+        self._press_calls.append(key)
+
+    async def _type(self, text):
+        self._type_calls.append(text)
+
+    async def _click(self, x, y):
+        self.mouse_pos = (x, y)
+
+    async def _move(self, x, y, steps=1):
+        self.mouse_pos = (x, y)
+
+    async def _wheel(self, dx, dy):
+        self._wheel_calls.append((dx, dy))
+
+    async def go_back(self):
+        if self.history_index > 0:
+            self.history_index -= 1
+            self.url = self.history[self.history_index]
+
+    async def go_forward(self):
+        if self.history_index < len(self.history) - 1:
+            self.history_index += 1
+            self.url = self.history[self.history_index]
+
+    async def reload(self, wait_until="load"):
+        pass
+
+    async def goto(self, url, wait_until="load"):
+        self.url = url
+        self.history = self.history[: self.history_index + 1]
+        self.history.append(url)
+        self.history_index = len(self.history) - 1
+
+    async def evaluate(self, script, *args):
+        if args:
+            self.zoomed = args[0]
+        return None
+
+    def once(self, event, handler):
+        self.events[event] = handler
+
+    def remove_listener(self, event, handler):
+        if self.events.get(event) is handler:
+            del self.events[event]
+
+    def locator(self, selector):
+        page = self
+
+        class Loc:
+            @property
+            def first(self_inner):
+                return self_inner
+
+            async def hover(self_inner, timeout=10_000):
+                page._hovered = selector
+
+            async def scroll_into_view_if_needed(self_inner):
+                page._scrolled = selector
+
+            async def get_attribute(self_inner, name, timeout=10_000):
+                return f"{name}-value"
+
+            async def element_handle(self_inner):
+                return None
+
+            async def click(self_inner, timeout=10_000):
+                pass
+
+            async def fill(self_inner, text, timeout=10_000):
+                pass
+
+            async def press(self_inner, key):
+                pass
+
+            async def wait_for(self_inner, timeout=15_000):
+                pass
+
+            async def inner_text(self_inner):
+                return "hello"
+
+            async def aria_snapshot(self_inner):
+                return "snap"
+
+        return Loc()
+
+
+class RichFakeContext:
+    def __init__(self):
+        self.pages = [RichFakePage("https://start.test/")]
+        self._cookies = [{"name": "a", "value": "1", "domain": "start.test", "path": "/"}]
+
+    async def new_page(self):
+        page = RichFakePage()
+        self.pages.append(page)
+        return page
+
+    async def cookies(self, urls=None):
+        return list(self._cookies)
+
+    async def add_cookies(self, cookies):
+        self._cookies.extend(cookies)
+
+
+def test_reload_forward_hover_scroll_zoom_mouse():
+    ctx = RichFakeContext()
+    c = PageController(ctx)
+    page = ctx.pages[0]
+    run(c.dispatch("navigate", {"url": "https://a.test/"}))
+    run(c.dispatch("navigate", {"url": "https://b.test/"}))
+    assert page.url == "https://b.test/"
+    run(c.dispatch("back", {}))
+    assert page.url == "https://a.test/"
+    result = run(c.dispatch("forward", {}))
+    assert result["url"] == "https://b.test/"
+    run(c.dispatch("reload", {}))
+    run(c.dispatch("hover", {"selector": "#x"}))
+    assert page._hovered == "#x"
+    run(c.dispatch("scroll", {"delta_y": 200}))
+    assert page._wheel_calls == [(0, 200)]
+    run(c.dispatch("scroll", {"selector": "#el"}))
+    assert page._scrolled == "#el"
+    zoomed = run(c.dispatch("zoom", {"factor": 1.5}))
+    assert zoomed["zoom"] == 1.5
+    moved = run(c.dispatch("mouse_move", {"x": 10, "y": 20}))
+    assert moved["x"] == 10 and page.mouse_pos == (10, 20)
+    attr = run(c.dispatch("attribute", {"selector": "a", "name": "href"}))
+    assert attr == {"name": "href", "value": "href-value"}
+
+
+def test_cookies_get_set_and_dialog_arm():
+    ctx = RichFakeContext()
+    c = PageController(ctx)
+    got = run(c.dispatch("cookies_get", {}))
+    assert got["count"] == 1
+    set_result = run(c.dispatch("cookies_set", {"cookies": [{"name": "b", "value": "2", "url": "https://start.test/"}]}))
+    assert set_result["count"] == 1
+    with pytest.raises(ControlError, match="non-empty"):
+        run(c.dispatch("cookies_set", {"cookies": []}))
+    armed = run(c.dispatch("handle_dialog", {"accept": False}))
+    assert armed["armed"] is True and armed["accept"] is False
+    with pytest.raises(ControlError, match="zoom"):
+        run(c.dispatch("zoom", {"factor": 9}))
+
+
+def test_switch_frame_main_clears():
+    ctx = RichFakeContext()
+    c = PageController(ctx)
+    c._frame = object()
+    result = run(c.dispatch("switch_frame", {}))
+    assert result["frame"] == "main"
+    assert c._frame is None
+
+
 # ---------------------------------------------------------------------------
 # Percent-encoded scheme bypass (fix 3)
 # ---------------------------------------------------------------------------

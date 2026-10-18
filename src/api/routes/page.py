@@ -11,15 +11,29 @@ from ...services.browser.launcher import BrowserControlError
 from ..dependencies import get_browser_launcher, get_profile_manager
 from ..helpers import require_profile
 from ..schemas.page import (
+    AttributeRequest,
     ClickAtRequest,
     ClickRequest,
+    CookiesSetRequest,
+    ElementsRequest,
+    EmulateRequest,
     EvaluateRequest,
+    HandleDialogRequest,
+    HoverRequest,
     KeyboardTypeRequest,
+    MouseMoveRequest,
     NavigateRequest,
+    NetworkToggleRequest,
     PressRequest,
+    ReloadRequest,
+    ScrollRequest,
+    SwitchFrameRequest,
     TabNewRequest,
     TypeRequest,
+    WaitLoadRequest,
     WaitRequest,
+    WindowStateRequest,
+    ZoomRequest,
 )
 
 if TYPE_CHECKING:
@@ -57,6 +71,17 @@ def back(name: str, pm=_PM, bl=_BL) -> dict:
     return _run(name, pm, bl, "back")
 
 
+@router.post("/forward")
+def forward(name: str, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "forward")
+
+
+@router.post("/reload")
+def reload(name: str, body: ReloadRequest | None = None, pm=_PM, bl=_BL) -> dict:
+    params = body.model_dump() if body else {}
+    return _run(name, pm, bl, "reload", params)
+
+
 @router.get("/snapshot")
 def snapshot(name: str, max_chars: int = Query(40_000, ge=500, le=200_000), pm=_PM, bl=_BL) -> dict:
     """Accessibility tree of the active tab, the best view for choosing selectors."""
@@ -68,10 +93,11 @@ def text(
     name: str,
     selector: str = "body",
     max_chars: int = Query(40_000, ge=500, le=200_000),
+    multiple: bool = Query(False),
     pm=_PM,
     bl=_BL,
 ) -> dict:
-    return _run(name, pm, bl, "text", {"selector": selector, "max_chars": max_chars})
+    return _run(name, pm, bl, "text", {"selector": selector, "max_chars": max_chars, "multiple": multiple})
 
 
 @router.post("/click")
@@ -107,6 +133,65 @@ def wait_for(name: str, body: WaitRequest, pm=_PM, bl=_BL) -> dict:
     return _run(name, pm, bl, "wait_for", body.model_dump())
 
 
+@router.post("/hover")
+def hover(name: str, body: HoverRequest, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "hover", body.model_dump())
+
+
+@router.post("/scroll")
+def scroll(name: str, body: ScrollRequest, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "scroll", body.model_dump())
+
+
+@router.post("/attribute")
+def attribute(name: str, body: AttributeRequest, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "attribute", body.model_dump())
+
+
+@router.get("/cookies")
+def cookies_get(
+    name: str,
+    urls: list[str] | None = Query(None),
+    pm=_PM,
+    bl=_BL,
+) -> dict:
+    """Runtime cookies of the running browser context."""
+    return _run(name, pm, bl, "cookies_get", {"urls": urls} if urls else {})
+
+
+@router.post("/cookies")
+def cookies_set(name: str, body: CookiesSetRequest, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "cookies_set", body.model_dump())
+
+
+@router.post("/frame")
+def switch_frame(name: str, body: SwitchFrameRequest | None = None, pm=_PM, bl=_BL) -> dict:
+    """Switch locator scope into an iframe; empty body returns to the main frame."""
+    params = body.model_dump() if body else {}
+    return _run(name, pm, bl, "switch_frame", params)
+
+
+@router.post("/dialog")
+def handle_dialog(name: str, body: HandleDialogRequest, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "handle_dialog", body.model_dump())
+
+
+@router.post("/zoom")
+def zoom(name: str, body: ZoomRequest, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "zoom", body.model_dump())
+
+
+@router.post("/mouse-move")
+def mouse_move(name: str, body: MouseMoveRequest, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "mouse_move", body.model_dump())
+
+
+@router.post("/elements")
+def elements(name: str, body: ElementsRequest, pm=_PM, bl=_BL) -> dict:
+    """List matching elements for loop_elements (index, text, live fox-loop selector)."""
+    return _run(name, pm, bl, "elements", body.model_dump(exclude_none=True))
+
+
 @router.get("/screenshot", responses={200: {"content": {"image/png": {}}}})
 def screenshot(
     name: str,
@@ -130,6 +215,26 @@ def screenshot(
 def evaluate(name: str, body: EvaluateRequest, pm=_PM, bl=_BL) -> dict:
     """Run JavaScript in the active tab and return its JSON-serialisable result."""
     return _run(name, pm, bl, "evaluate", body.model_dump())
+
+
+@router.post("/emulate")
+def emulate(name: str, body: EmulateRequest, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "emulate", body.model_dump())
+
+
+@router.post("/network-toggle")
+def network_toggle(name: str, body: NetworkToggleRequest, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "network_toggle", body.model_dump())
+
+
+@router.post("/wait-load")
+def wait_load(name: str, body: WaitLoadRequest, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "wait_load", body.model_dump())
+
+
+@router.post("/window-state")
+def window_state(name: str, body: WindowStateRequest, pm=_PM, bl=_BL) -> dict:
+    return _run(name, pm, bl, "window_state", body.model_dump())
 
 
 @router.get("/tabs")

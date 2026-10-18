@@ -13,6 +13,9 @@ class ClickRequest(BaseModel):
         description="Playwright selector: CSS, text=..., or role=button[name='...']"
     )
     timeout: int = Field(10_000, ge=100, le=120_000)
+    button: Literal["left", "right", "middle"] = "left"
+    click_count: int = Field(1, ge=1, le=5)
+    delay: int = Field(0, ge=0, le=5_000, description="Pause between mousedown/mouseup in ms")
 
 
 class TypeRequest(BaseModel):
@@ -21,6 +24,7 @@ class TypeRequest(BaseModel):
     submit: bool = Field(False, description="Press Enter after typing")
     clear: bool = Field(True, description="Replace the field's value instead of appending")
     timeout: int = Field(10_000, ge=100, le=120_000)
+    delay: int = Field(0, ge=0, le=2_000, description="Delay between keystrokes in ms")
 
 
 class PressRequest(BaseModel):
@@ -51,3 +55,87 @@ class EvaluateRequest(BaseModel):
 
 class TabNewRequest(BaseModel):
     url: str | None = None
+
+
+class HoverRequest(BaseModel):
+    selector: str
+    timeout: int = Field(10_000, ge=100, le=120_000)
+
+
+class ScrollRequest(BaseModel):
+    selector: str | None = None
+    delta_x: float = 0
+    delta_y: float = 0
+    x: float | None = Field(None, ge=0)
+    y: float | None = Field(None, ge=0)
+
+
+class AttributeRequest(BaseModel):
+    selector: str
+    name: str = Field(description="Attribute name, e.g. href, value, class")
+    timeout: int = Field(10_000, ge=100, le=120_000)
+    multiple: bool = False
+
+
+class CookiesSetRequest(BaseModel):
+    cookies: list[dict] = Field(description="Playwright cookie objects")
+
+
+class SwitchFrameRequest(BaseModel):
+    selector: str | None = Field(None, description="iframe CSS/Playwright selector; omit to return to main")
+    name: str | None = None
+    url: str | None = None
+
+
+class HandleDialogRequest(BaseModel):
+    accept: bool = True
+    prompt_text: str = Field("", max_length=10_000)
+    timeout: int = Field(
+        0,
+        ge=0,
+        le=120_000,
+        description="0 = arm one-shot handler; >0 = wait for dialog up to timeout ms",
+    )
+
+
+class ZoomRequest(BaseModel):
+    factor: float = Field(1.0, ge=0.25, le=5.0)
+
+
+class MouseMoveRequest(BaseModel):
+    x: float = Field(ge=0)
+    y: float = Field(ge=0)
+    steps: int = Field(1, ge=1, le=100)
+
+
+class ReloadRequest(BaseModel):
+    wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] = "load"
+
+
+class ElementsRequest(BaseModel):
+    selector: str
+    timeout: int = Field(10_000, ge=100, le=120_000)
+    max_count: int = Field(500, ge=1, le=2000)
+    loop_id: str | None = Field(
+        None,
+        max_length=64,
+        description="Tag matching nodes with fox-loop attributes (live selectors)",
+    )
+    reverse: bool = Field(False, description="Return elements in reverse document order")
+
+
+class EmulateRequest(BaseModel):
+    model: str = Field("iPhone 11", max_length=80)
+
+
+class NetworkToggleRequest(BaseModel):
+    offline: bool = False
+
+
+class WaitLoadRequest(BaseModel):
+    wait_until: Literal["load", "domcontentloaded", "networkidle"] = "load"
+    timeout: int = Field(30_000, ge=100, le=120_000)
+
+
+class WindowStateRequest(BaseModel):
+    state: Literal["maximized", "minimized", "normal", "fullscreen"] = "maximized"
