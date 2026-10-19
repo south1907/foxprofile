@@ -8,6 +8,7 @@ stdout as "CONTROL:<port>:<token>" so the launcher can forward API calls.
 from __future__ import annotations
 
 import base64
+import os
 import re
 import secrets
 from typing import Any
@@ -428,6 +429,49 @@ class PageController:
         page = await self._page()
         return {"result": await page.evaluate(script)}
 
+    async def upload(
+        self,
+        selector: str,
+        paths: list[str] | str,
+        timeout: int = 15_000,
+        click_selector: str | None = None,
+    ) -> dict[str, Any]:
+        """Set files on an <input type=file> (works on hidden inputs).
+
+        If ``click_selector`` is set, click that control while waiting for a
+        file chooser (Facebook Photo/video button), then set files on the chooser.
+        """
+        page = await self._page()
+        root = await self._root()
+        raw = paths if isinstance(paths, list) else [paths]
+        cleaned: list[str] = []
+        for item in raw:
+            path = os.path.abspath(str(item or "").strip())
+            if not path or not os.path.isfile(path):
+                raise ControlError(f"Upload file not found: {item}")
+            cleaned.append(path)
+        if not cleaned:
+            raise ControlError("Upload requires at least one file path")
+
+        mode = "input"
+        if click_selector:
+            mode = "chooser"
+            async with page.expect_file_chooser(timeout=timeout) as chooser_info:
+                await root.locator(click_selector).first.click(timeout=timeout)
+            chooser = await chooser_info.value
+            await chooser.set_files(cleaned)
+        else:
+            loc = root.locator(selector).first
+            # File inputs are often display:none; wait for attached, not visible.
+            await loc.wait_for(state="attached", timeout=timeout)
+            await loc.set_input_files(cleaned, timeout=timeout)
+        return {
+            **(await self._describe(page)),
+            "paths": cleaned,
+            "count": len(cleaned),
+            "mode": mode,
+        }
+
     async def emulate(self, model: str = "iPhone 11") -> dict[str, Any]:
         """Set viewport to a named device preset (best-effort mobile emulation)."""
         presets = {
@@ -532,6 +576,7 @@ class PageController:
         "elements",
         "screenshot",
         "evaluate",
+        "upload",
         "emulate",
         "network_toggle",
         "wait_load",

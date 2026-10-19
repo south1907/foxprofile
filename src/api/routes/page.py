@@ -30,6 +30,7 @@ from ..schemas.page import (
     SwitchFrameRequest,
     TabNewRequest,
     TypeRequest,
+    UploadRequest,
     WaitLoadRequest,
     WaitRequest,
     WindowStateRequest,
@@ -215,6 +216,12 @@ def screenshot(
 def evaluate(name: str, body: EvaluateRequest, pm=_PM, bl=_BL) -> dict:
     """Run JavaScript in the active tab and return its JSON-serialisable result."""
     return _run(name, pm, bl, "evaluate", body.model_dump())
+
+
+@router.post("/upload")
+def upload(name: str, body: UploadRequest, pm=_PM, bl=_BL) -> dict:
+    """Attach local file(s) to an <input type=file> via Playwright set_input_files."""
+    return _run(name, pm, bl, "upload", body.model_dump())
 
 
 @router.post("/emulate")

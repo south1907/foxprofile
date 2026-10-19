@@ -53,6 +53,18 @@ class EvaluateRequest(BaseModel):
     )
 
 
+class UploadRequest(BaseModel):
+    selector: str = Field(
+        description="File input selector, e.g. input[type=file] or form input[accept*='image']"
+    )
+    paths: list[str] | str = Field(description="Absolute path(s) to local file(s)")
+    timeout: int = Field(15_000, ge=100, le=120_000)
+    click_selector: str | None = Field(
+        None,
+        description="Optional control to click while catching the file chooser (e.g. Photo/video)",
+    )
+
+
 class TabNewRequest(BaseModel):
     url: str | None = None
 
