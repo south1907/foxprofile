@@ -241,6 +241,8 @@ class ChromeEngine:
 
         self._playwright = await async_playwright().start()
         self.profile_dir.mkdir(parents=True, exist_ok=True)
+        downloads_dir = self.profile_dir / "downloads"
+        downloads_dir.mkdir(parents=True, exist_ok=True)
         set_webrtc_policy(
             self.profile_dir, WEBRTC_POLICY_PROXY if self.bridge else WEBRTC_POLICY_DIRECT
         )
@@ -253,6 +255,7 @@ class ChromeEngine:
             no_viewport=True,
             chromium_sandbox=self.sandbox,
             accept_downloads=True,
+            downloads_path=str(downloads_dir),
         )
         if self.geo and self.geo.latitude is not None and self.geo.longitude is not None:
             # Only the position is emulated; sites still have to ask for permission.

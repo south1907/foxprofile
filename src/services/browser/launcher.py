@@ -211,7 +211,7 @@ class BrowserLauncher:
         profile_name: str,
         action: str,
         params: dict[str, Any] | None = None,
-        timeout: float = 60,
+        timeout: float = 135,
     ) -> Any:
         """Run a page action in a running profile's browser and return its result."""
         with self._lock:

@@ -16,6 +16,10 @@ class ClickRequest(BaseModel):
     button: Literal["left", "right", "middle"] = "left"
     click_count: int = Field(1, ge=1, le=5)
     delay: int = Field(0, ge=0, le=5_000, description="Pause between mousedown/mouseup in ms")
+    force: bool = Field(
+        False,
+        description="Bypass actionability checks (useful when overlays intercept pointer events)",
+    )
 
 
 class TypeRequest(BaseModel):
@@ -62,6 +66,30 @@ class UploadRequest(BaseModel):
     click_selector: str | None = Field(
         None,
         description="Optional control to click while catching the file chooser (e.g. Photo/video)",
+    )
+
+
+class WaitDownloadRequest(BaseModel):
+    timeout: int = Field(
+        120_000,
+        ge=100,
+        le=600_000,
+        description="How long to wait for the next browser download (ms)",
+    )
+    save_as: str | None = Field(
+        None,
+        max_length=4_000,
+        description="Absolute path to copy the file to; omit to keep profile downloads/",
+    )
+    pattern: str | None = Field(
+        None,
+        max_length=500,
+        description="Optional substring filter on the suggested filename (case-insensitive)",
+    )
+    click_selector: str | None = Field(
+        None,
+        max_length=2_000,
+        description="Optional element to click while waiting (atomic expect_download)",
     )
 
 

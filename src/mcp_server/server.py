@@ -336,6 +336,33 @@ async def browser_evaluate(profile: str, script: str) -> dict:
     return await _arequest("POST", _page(profile, "evaluate"), {"script": script})
 
 
+@mcp.tool(annotations=_PAGE_ACT)
+async def browser_wait_download(
+    profile: str,
+    timeout_ms: int = 120_000,
+    save_as: str | None = None,
+    pattern: str | None = None,
+    click_selector: str | None = None,
+) -> dict:
+    """Wait for a browser file download. Files land in the profile's downloads/ folder
+    unless save_as is an absolute path. Optional pattern filters suggested filename;
+    optional click_selector clicks while waiting (like a Download button)."""
+    body: dict = {"timeout": timeout_ms}
+    if save_as:
+        body["save_as"] = save_as
+    if pattern:
+        body["pattern"] = pattern
+    if click_selector:
+        body["click_selector"] = click_selector
+    return await _arequest("POST", _page(profile, "wait-download"), body)
+
+
+@mcp.tool(annotations=_PAGE_READ)
+async def browser_downloads(profile: str) -> dict:
+    """List recent browser downloads from this profile session."""
+    return await _arequest("GET", _page(profile, "downloads"))
+
+
 @mcp.tool(annotations=_PAGE_READ)
 async def browser_tabs(profile: str) -> dict:
     """List the profile's open tabs and which one is active."""

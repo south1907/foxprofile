@@ -149,6 +149,8 @@ async def run_browser(
     locale: str = "",
 ) -> int:
     profile_dir = os.path.join(os.getcwd(), DATA_DIR, profile_name)
+    downloads_dir = os.path.join(profile_dir, "downloads")
+    os.makedirs(downloads_dir, exist_ok=True)
 
     launch_config = {
         "headless": HEADLESS,
@@ -158,6 +160,10 @@ async def run_browser(
         "block_images": False,
         "user_data_dir": profile_dir,
         "persistent_context": True,
+        # Persist browser downloads under the profile (Playwright otherwise uses a
+        # temp dir that vanishes when the context closes).
+        "accept_downloads": True,
+        "downloads_path": downloads_dir,
         **geo_overrides(timezone, locale),
     }
 

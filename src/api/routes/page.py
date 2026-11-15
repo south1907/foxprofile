@@ -31,6 +31,7 @@ from ..schemas.page import (
     TabNewRequest,
     TypeRequest,
     UploadRequest,
+    WaitDownloadRequest,
     WaitLoadRequest,
     WaitRequest,
     WindowStateRequest,
@@ -49,10 +50,17 @@ def _run(
     bl: IBrowserLauncher,
     action: str,
     params: dict[str, Any] | None = None,
+    control_timeout: float | None = None,
 ) -> Any:
     require_profile(name, pm)
+    if control_timeout is None and params and isinstance(params.get("timeout"), (int, float)):
+        derived = float(params["timeout"]) / 1000.0 + 15.0
+        if derived > 135.0:
+            control_timeout = derived
     try:
-        return bl.control(name, action, params or {})
+        if control_timeout is None:
+            return bl.control(name, action, params or {})
+        return bl.control(name, action, params or {}, timeout=control_timeout)
     except BrowserControlError as e:
         raise HTTPException(status_code=e.status, detail=str(e)) from e
 
@@ -222,6 +230,27 @@ def evaluate(name: str, body: EvaluateRequest, pm=_PM, bl=_BL) -> dict:
 def upload(name: str, body: UploadRequest, pm=_PM, bl=_BL) -> dict:
     """Attach local file(s) to an <input type=file> via Playwright set_input_files."""
     return _run(name, pm, bl, "upload", body.model_dump())
+
+
+@router.post("/wait-download")
+def wait_download(name: str, body: WaitDownloadRequest, pm=_PM, bl=_BL) -> dict:
+    """Wait for a browser download (profile downloads/ or save_as path)."""
+    params = body.model_dump()
+    # HTTP timeout to the control server must outlive Playwright's wait.
+    return _run(
+        name,
+        pm,
+        bl,
+        "wait_download",
+        params,
+        control_timeout=(params.get("timeout") or 120_000) / 1000.0 + 30.0,
+    )
+
+
+@router.get("/downloads")
+def downloads(name: str, pm=_PM, bl=_BL) -> dict:
+    """List recent downloads observed in this browser session."""
+    return _run(name, pm, bl, "downloads")
 
 
 @router.post("/emulate")

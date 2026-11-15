@@ -1,4 +1,5 @@
 import asyncio
+import os
 
 import pytest
 
@@ -39,9 +40,13 @@ class FakePage:
     def __init__(self, url="about:blank"):
         self.url = url
         self.closed = False
+        self._listeners: dict[str, list] = {}
 
     def is_closed(self):
         return self.closed
+
+    def on(self, event, handler):
+        self._listeners.setdefault(event, []).append(handler)
 
     async def title(self):
         return "T"
@@ -59,6 +64,10 @@ class FakePage:
 class FakeContext:
     def __init__(self, n=1):
         self.pages = [FakePage(f"https://p{i}.test/") for i in range(n)]
+        self._listeners: dict[str, list] = {}
+
+    def on(self, event, handler):
+        self._listeners.setdefault(event, []).append(handler)
 
     async def new_page(self):
         page = FakePage()
@@ -212,6 +221,10 @@ class RichFakeContext:
     def __init__(self):
         self.pages = [RichFakePage("https://start.test/")]
         self._cookies = [{"name": "a", "value": "1", "domain": "start.test", "path": "/"}]
+        self._listeners: dict[str, list] = {}
+
+    def on(self, event, handler):
+        self._listeners.setdefault(event, []).append(handler)
 
     async def new_page(self):
         page = RichFakePage()
@@ -223,6 +236,71 @@ class RichFakeContext:
 
     async def add_cookies(self, cookies):
         self._cookies.extend(cookies)
+
+
+class FakeDownload:
+    def __init__(self, path, suggested="file.bin", url="https://x/file.bin", fail=None):
+        self._path = path
+        self.suggested_filename = suggested
+        self.url = url
+        self._fail = fail
+        self.saved_as = None
+
+    async def failure(self):
+        return self._fail
+
+    async def path(self):
+        return self._path
+
+    async def save_as(self, dest):
+        self.saved_as = dest
+        with open(self._path, "rb") as src, open(dest, "wb") as dst:
+            dst.write(src.read())
+
+
+def test_wait_download_from_queue(tmp_path):
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"abc")
+    dest = tmp_path / "out.bin"
+    ctx = FakeContext()
+    c = PageController(ctx)
+    run(c._download_queue.put(FakeDownload(str(src), suggested="clip.mp4")))
+    result = run(
+        c.dispatch(
+            "wait_download",
+            {"timeout": 2_000, "save_as": str(dest), "pattern": ".mp4"},
+        )
+    )
+    assert result["path"] == str(dest)
+    assert isinstance(result["path"], str)
+    assert result["suggested_filename"] == "clip.mp4"
+    assert result["bytes"] == 3
+    assert dest.read_bytes() == b"abc"
+    listed = run(c.dispatch("downloads", {}))
+    assert listed["pending"] == 0
+
+
+def test_wait_download_save_as_directory_uses_suggested_name(tmp_path):
+    src = tmp_path / "src.bin"
+    src.write_bytes(b"xyz")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    c = PageController(FakeContext())
+    run(c._download_queue.put(FakeDownload(str(src), suggested="vid_1080p.mp4")))
+    result = run(
+        c.dispatch(
+            "wait_download",
+            {"timeout": 2_000, "save_as": str(out_dir) + os.sep, "pattern": "1080"},
+        )
+    )
+    assert result["path"] == str(out_dir / "vid_1080p.mp4")
+    assert (out_dir / "vid_1080p.mp4").read_bytes() == b"xyz"
+
+
+def test_wait_download_timeout():
+    c = PageController(FakeContext())
+    with pytest.raises(ControlError, match="Timed out"):
+        run(c.dispatch("wait_download", {"timeout": 100}))
 
 
 def test_reload_forward_hover_scroll_zoom_mouse():
@@ -273,6 +351,40 @@ def test_switch_frame_main_clears():
     result = run(c.dispatch("switch_frame", {}))
     assert result["frame"] == "main"
     assert c._frame is None
+
+
+def test_evaluate_soft_succeeds_when_navigation_destroys_context():
+    """Clicks that navigate kill the page JS context mid-evaluate."""
+    ctx = RichFakeContext()
+    page = ctx.pages[0]
+    page._load_waits = 0
+
+    async def boom(script, *args):
+        raise Exception("Page.evaluate: Execution context was destroyed, most likely because of a navigation.")
+
+    async def wait_load(state="load", timeout=0):
+        page._load_waits += 1
+
+    page.evaluate = boom
+    page.wait_for_load_state = wait_load
+    c = PageController(ctx)
+    result = run(c.dispatch("evaluate", {"script": "() => { location.href='/x'; }"}))
+    assert result["result"] == "ok:navigated"
+    assert result["navigated"] is True
+    assert page._load_waits == 1
+
+
+def test_evaluate_still_raises_other_errors():
+    ctx = RichFakeContext()
+    page = ctx.pages[0]
+
+    async def boom(script, *args):
+        raise Exception("ReferenceError: foo is not defined")
+
+    page.evaluate = boom
+    c = PageController(ctx)
+    with pytest.raises(Exception, match="ReferenceError"):
+        run(c.dispatch("evaluate", {"script": "foo"}))
 
 
 # ---------------------------------------------------------------------------

@@ -7,7 +7,9 @@ stdout as "CONTROL:<port>:<token>" so the launcher can forward API calls.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import os
 import re
 import secrets
@@ -20,6 +22,11 @@ ALLOWED_SCHEMES = ("http", "https", "about")
 MAX_FULL_PAGE_HEIGHT = 16_384
 MAX_TEXT = 40_000
 TOKEN_HEADER = "X-Control-Token"
+_NAV_DESTROYED = re.compile(
+    r"Execution context was destroyed|most likely because of a navigation|"
+    r"Target closed|Frame was detached|navigating frame was detached",
+    re.I,
+)
 
 
 class ControlError(Exception):
@@ -77,6 +84,80 @@ class PageController:
         self._current: Any = None
         self._frame: Any = None
         self._dialog_handler: Any = None
+        # Browser downloads (accept_downloads + downloads_path on launch).
+        # Queue holds Playwright Download objects until wait_download claims them.
+        self._download_queue: asyncio.Queue[Any] = asyncio.Queue()
+        # Downloads skipped by a pattern filter, still claimable by a later wait.
+        self._held_downloads: list[Any] = []
+        self._download_history: list[dict[str, Any]] = []
+        self._watched_pages: set[int] = set()
+        for page in self._open_pages():
+            self._watch_downloads(page)
+        context.on("page", self._watch_downloads)
+
+    def _watch_downloads(self, page: Any) -> None:
+        """Attach a download listener once per page (existing + newly opened)."""
+        try:
+            key = id(page)
+            if key in self._watched_pages:
+                return
+            self._watched_pages.add(key)
+            page.on("download", self._on_download)
+        except Exception:
+            pass
+
+    def _on_download(self, download: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        loop.create_task(self._enqueue_download(download))
+
+    async def _enqueue_download(self, download: Any) -> None:
+        """Wait until the download finishes (or fails), then queue it."""
+        suggested = ""
+        url = ""
+        try:
+            suggested = download.suggested_filename or ""
+            url = download.url or ""
+            failure = await download.failure()
+            if failure:
+                entry = {
+                    "ok": False,
+                    "error": str(failure),
+                    "suggested_filename": suggested,
+                    "url": url,
+                }
+                self._remember_download(entry)
+                return
+            # Keep the Download object so wait_download can still save_as().
+            await self._download_queue.put(download)
+            path = None
+            with contextlib.suppress(Exception):
+                raw = await download.path()
+                path = str(raw) if raw is not None else None
+            self._remember_download(
+                {
+                    "ok": True,
+                    "path": path,
+                    "suggested_filename": suggested,
+                    "url": url,
+                }
+            )
+        except Exception as e:
+            self._remember_download(
+                {
+                    "ok": False,
+                    "error": f"{type(e).__name__}: {e}",
+                    "suggested_filename": suggested,
+                    "url": url,
+                }
+            )
+
+    def _remember_download(self, entry: dict[str, Any]) -> None:
+        self._download_history.append(entry)
+        if len(self._download_history) > 50:
+            self._download_history = self._download_history[-50:]
 
     # --- page selection ---------------------------------------------------
 
@@ -170,6 +251,7 @@ class PageController:
         button: str = "left",
         click_count: int = 1,
         delay: int = 0,
+        force: bool = False,
     ) -> dict[str, Any]:
         root = await self._root()
         btn = button if button in ("left", "right", "middle") else "left"
@@ -180,6 +262,7 @@ class PageController:
             button=btn,
             click_count=count,
             delay=pause,
+            force=bool(force),
         )
         return await self._describe(await self._page())
 
@@ -223,6 +306,40 @@ class PageController:
     async def keyboard_type(self, text: str) -> dict[str, Any]:
         """Type into whatever element has focus."""
         page = await self._page()
+        if text and hasattr(page.keyboard, "insert_text"):
+            pasted = False
+            with contextlib.suppress(Exception):
+                pasted = bool(
+                    await page.evaluate(
+                        """(rawText) => {
+                            const el = document.activeElement;
+                            if (!el || !el.isContentEditable) return false;
+                            const dt = new DataTransfer();
+                            dt.setData('text/plain', String(rawText));
+                            const ev = new ClipboardEvent('paste', {
+                                bubbles: true,
+                                cancelable: true,
+                                composed: true,
+                                clipboardData: dt,
+                            });
+                            el.dispatchEvent(ev);
+                            return Boolean(ev.defaultPrevented);
+                        }""",
+                        text,
+                    )
+                )
+            if pasted:
+                await asyncio.sleep(0.15)
+                return await self._describe(page)
+            lines = text.replace("\r\n", "\n").split("\n")
+            for idx, line in enumerate(lines):
+                if line:
+                    await page.keyboard.insert_text(line)
+                    await asyncio.sleep(0.04)
+                if idx < len(lines) - 1:
+                    await page.keyboard.press("Shift+Enter")
+                    await asyncio.sleep(0.04)
+            return await self._describe(page)
         await page.keyboard.type(text)
         return await self._describe(page)
 
@@ -426,8 +543,23 @@ class PageController:
         return {**await self._describe(page), "png_base64": base64.b64encode(png).decode()}
 
     async def evaluate(self, script: str) -> dict[str, Any]:
+        # Use selected frame when switch_frame is active (same as click/text).
+        # Evaluating only on the top-level page misses applet iframe UI.
+        #
+        # Clicks that navigate (profile link, post thumb, "Xong") destroy the
+        # page's JS context mid-evaluate. Treat that as soft success so flows
+        # can continue with a follow-up wait/check step.
+        root = await self._root()
         page = await self._page()
-        return {"result": await page.evaluate(script)}
+        try:
+            return {"result": await root.evaluate(script)}
+        except Exception as e:
+            msg = str(e)
+            if not _NAV_DESTROYED.search(msg):
+                raise
+            with contextlib.suppress(Exception):
+                await page.wait_for_load_state("domcontentloaded", timeout=15_000)
+            return {"result": "ok:navigated", "navigated": True}
 
     async def upload(
         self,
@@ -470,6 +602,204 @@ class PageController:
             "paths": cleaned,
             "count": len(cleaned),
             "mode": mode,
+        }
+
+    async def _finalize_download(
+        self,
+        download: Any,
+        save_as: str | None = None,
+    ) -> dict[str, Any]:
+        suggested = download.suggested_filename or "download.bin"
+        url = download.url or ""
+        failure = await download.failure()
+        if failure:
+            raise ControlError(f"Download failed: {failure}")
+        if save_as and str(save_as).strip():
+            raw_save = str(save_as).strip()
+            dest = os.path.abspath(raw_save.rstrip("/\\"))
+            # Directory marker, existing dir, or no file extension → use suggested name.
+            looks_like_dir = (
+                raw_save.endswith(("/", "\\"))
+                or os.path.isdir(dest)
+                or not os.path.splitext(dest)[1]
+            )
+            if looks_like_dir:
+                os.makedirs(dest, exist_ok=True)
+                dest = os.path.join(dest, suggested)
+            else:
+                parent = os.path.dirname(dest)
+                if parent:
+                    os.makedirs(parent, exist_ok=True)
+            await download.save_as(dest)
+            path = dest
+        else:
+            raw = await download.path()
+            if not raw:
+                raise ControlError("Download finished but no file path is available")
+            path = str(raw)
+        size = None
+        with contextlib.suppress(OSError):
+            size = os.path.getsize(path)
+        return {
+            "path": str(path),
+            "suggested_filename": suggested,
+            "url": url,
+            "bytes": size,
+        }
+
+    async def _drain_extra_downloads(self, grace_ms: int = 400) -> int:
+        """Drop sibling downloads from the same click burst (Google often fires 2)."""
+        dropped = len(self._held_downloads)
+        self._held_downloads.clear()
+
+        def flush_queue() -> int:
+            n = 0
+            while True:
+                try:
+                    self._download_queue.get_nowait()
+                    n += 1
+                except asyncio.QueueEmpty:
+                    return n
+
+        dropped += flush_queue()
+        if grace_ms > 0:
+            await asyncio.sleep(grace_ms / 1000.0)
+            dropped += flush_queue()
+        return dropped
+
+    async def wait_download(
+        self,
+        timeout: int = 120_000,
+        save_as: str | None = None,
+        pattern: str | None = None,
+        click_selector: str | None = None,
+    ) -> dict[str, Any]:
+        """Wait for a browser download and return its saved path.
+
+        Call after (or while) a UI action that triggers a download. Downloads are
+        also collected in the background from page ``download`` events, so a file
+        that finished during an earlier wait (e.g. an upscaling toast) is still
+        available here.
+
+        If ``click_selector`` is set, click that element while waiting (atomic
+        ``expect_download``), same pattern as ``upload`` + ``click_selector``.
+        ``pattern`` filters by substring of the suggested filename (case-insensitive).
+        ``save_as`` copies the file to an absolute path; omit to keep the file under
+        the profile ``downloads/`` directory.
+        """
+        page = await self._page()
+        needle = (pattern or "").strip().lower() or None
+        timeout = max(100, min(int(timeout or 120_000), 600_000))
+
+        if click_selector:
+            root = await self._root()
+            async with page.expect_download(timeout=timeout) as download_info:
+                await root.locator(click_selector).first.click(timeout=timeout)
+            download = await download_info.value
+            if needle and needle not in (download.suggested_filename or "").lower():
+                raise ControlError(
+                    f"Download filename {download.suggested_filename!r} "
+                    f"does not match pattern {pattern!r}"
+                )
+            result = await self._finalize_download(download, save_as)
+            # The page "download" listener may also queue this object; drop the duplicate.
+            await asyncio.sleep(0.15)
+            self._discard_queued_download(download)
+            dropped = await self._drain_extra_downloads()
+            return {**(await self._describe(page)), **result, "dropped": dropped}
+
+        # Prefer a 1080p / largest sibling if several downloads are already queued
+        # (one UI click on Google Flow often starts more than one file).
+        self._prefer_queued_download(needle)
+
+        deadline = asyncio.get_running_loop().time() + (timeout / 1000.0)
+        while True:
+            download = self._take_held_download(needle)
+            if download is None:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    raise ControlError(
+                        "Timed out waiting for a browser download"
+                        + (f" matching {pattern!r}" if needle else "")
+                    )
+                try:
+                    download = await asyncio.wait_for(
+                        self._download_queue.get(),
+                        timeout=remaining,
+                    )
+                except TimeoutError as e:
+                    raise ControlError(
+                        "Timed out waiting for a browser download"
+                        + (f" matching {pattern!r}" if needle else "")
+                    ) from e
+                suggested = (download.suggested_filename or "").lower()
+                if needle and needle not in suggested:
+                    self._held_downloads.append(download)
+                    continue
+            result = await self._finalize_download(download, save_as)
+            dropped = await self._drain_extra_downloads()
+            return {**(await self._describe(page)), **result, "dropped": dropped}
+
+    def _take_held_download(self, needle: str | None) -> Any | None:
+        if not self._held_downloads:
+            return None
+        if needle is None:
+            return self._held_downloads.pop(0)
+        for i, download in enumerate(self._held_downloads):
+            suggested = (download.suggested_filename or "").lower()
+            if needle in suggested:
+                return self._held_downloads.pop(i)
+        return None
+
+    def _prefer_queued_download(self, needle: str | None) -> None:
+        """If several downloads are already pending, surface the best match first."""
+        pending: list[Any] = list(self._held_downloads)
+        self._held_downloads.clear()
+        while True:
+            try:
+                pending.append(self._download_queue.get_nowait())
+            except asyncio.QueueEmpty:
+                break
+        if not pending:
+            return
+
+        def score(download: Any) -> tuple[int, int]:
+            name = (download.suggested_filename or "").lower()
+            if needle and needle not in name:
+                return (0, 0)
+            rank = 0
+            if "1080" in name:
+                rank += 3
+            if name.endswith(".mp4"):
+                rank += 2
+            if name.endswith(".webm"):
+                rank += 1
+            return (1 if (needle is None or needle in name) else 0, rank)
+
+        pending.sort(key=score, reverse=True)
+        # Best candidate goes to held (claimed next); the rest stay held behind it
+        # so _drain_extra_downloads can drop them after a successful claim.
+        self._held_downloads.extend(pending)
+
+    def _discard_queued_download(self, download: Any) -> None:
+        """Remove ``download`` from the pending queue if the listener also queued it."""
+        self._held_downloads = [d for d in self._held_downloads if d is not download]
+        kept: list[Any] = []
+        while True:
+            try:
+                item = self._download_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if item is not download:
+                kept.append(item)
+        for item in kept:
+            self._download_queue.put_nowait(item)
+
+    async def downloads(self) -> dict[str, Any]:
+        """Recent completed downloads observed in this browser session."""
+        return {
+            "downloads": list(self._download_history),
+            "pending": self._download_queue.qsize() + len(self._held_downloads),
         }
 
     async def emulate(self, model: str = "iPhone 11") -> dict[str, Any]:
@@ -577,6 +907,8 @@ class PageController:
         "screenshot",
         "evaluate",
         "upload",
+        "wait_download",
+        "downloads",
         "emulate",
         "network_toggle",
         "wait_load",
@@ -603,6 +935,7 @@ def build_app(controller: PageController, token: str) -> web.Application:
         try:
             body = await request.json()
             result = await controller.dispatch(body.get("action", ""), body.get("params") or {})
+            return web.json_response({"ok": True, "result": result})
         except ControlError as e:
             return web.json_response({"ok": False, "error": str(e)}, status=400)
         except Exception as e:  # Playwright timeouts, navigation errors, JS errors
@@ -613,7 +946,6 @@ def build_app(controller: PageController, token: str) -> web.Application:
                 {"ok": False, "error": f"{type(e).__name__}: {message[:500]}"},
                 status=422,
             )
-        return web.json_response({"ok": True, "result": result})
 
     app = web.Application(client_max_size=4 * 1024 * 1024)
     app.router.add_post("/action", handle)

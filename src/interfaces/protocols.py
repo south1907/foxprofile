@@ -71,7 +71,7 @@ class IBrowserLauncher(Protocol):
         profile_name: str,
         action: str,
         params: dict[str, Any] | None = None,
-        timeout: float = 60,
+        timeout: float = 135,
     ) -> Any: ...
 
     def wait_for_launch(

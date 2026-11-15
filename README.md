@@ -246,6 +246,8 @@ Prefix `/api/v1`. The full reference is at `/docs` while the app is running.
 | `POST` | `/browser/{name}/page/click-at` · `keyboard` | Click at coordinates, type into the focused element |
 | `GET` | `/browser/{name}/page/screenshot` | PNG of the tab (`?format=json` for base64) |
 | `POST` | `/browser/{name}/page/evaluate` | Run JavaScript |
+| `POST` | `/browser/{name}/page/wait-download` | Wait for a browser download (`save_as`, `pattern`, `click_selector`) |
+| `GET` | `/browser/{name}/page/downloads` | Recent downloads in this session |
 | `GET` / `POST` | `/browser/{name}/page/tabs` | List tabs / open a new tab |
 | `POST` / `DELETE` | `/browser/{name}/page/tabs/{index}/select` · `/page/tabs/{index}` | Select / close a tab |
 | `GET` | `/mcp/setup?base_url=...` | MCP configs for each AI app (used by the Connect AI dialog) |
