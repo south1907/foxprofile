@@ -183,9 +183,22 @@ def update_profile(
         if not valid:
             raise HTTPException(status_code=400, detail=msg)
 
-    if not pm.update_profile(
-        name, new_name, new_proxy or "", new_os, new_timezone or None, new_locale or None
-    ):
+    if new_name != name:
+        try:
+            with bl.exclusive(name):
+                updated = pm.update_profile(
+                    name, new_name, new_proxy or "", new_os, new_timezone or None, new_locale or None
+                )
+        except ProfileBusyError as e:
+            raise HTTPException(
+                status_code=409,
+                detail="Stop the browser before renaming",
+            ) from e
+    else:
+        updated = pm.update_profile(
+            name, new_name, new_proxy or "", new_os, new_timezone or None, new_locale or None
+        )
+    if not updated:
         raise HTTPException(status_code=409, detail="Update failed (name conflict?)")
 
     logger.info("API updated profile: %s -> %s", name, new_name)
@@ -210,7 +223,14 @@ def delete_profile(
             status_code=409,
             detail="Stop the browser before deleting",
         )
-    pm.delete_profile(name)
+    try:
+        with bl.exclusive(name):
+            pm.delete_profile(name)
+    except ProfileBusyError as e:
+        raise HTTPException(
+            status_code=409,
+            detail="Stop the browser before deleting",
+        ) from e
     logger.info("API deleted profile: %s", name)
     bus.emit()
     return SuccessResponse(message=f"Profile '{name}' deleted")
@@ -237,18 +257,27 @@ def get_data_dir(
 @router.post(
     "/{name}/export",
     response_model=ExportResponse,
-    responses={404: {"model": ErrorResponse}},
+    responses={404: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
 )
 def export_profile(
     name: str,
     body: ExportRequest,
     pm: IProfileManager = Depends(get_profile_manager),
+    bl: IBrowserLauncher = Depends(get_browser_launcher),
 ) -> ExportResponse:
     require_profile(name, pm)
     if not pathlib.Path(body.export_dir).is_dir():
         raise HTTPException(status_code=400, detail="export_dir is not a directory")
 
-    success, result = pm.export_profile(name, body.export_dir, body.include_data)
+    if body.include_data:
+        _require_stopped(name, bl, "exporting profile data")
+        try:
+            with bl.exclusive(name):
+                success, result = pm.export_profile(name, body.export_dir, body.include_data)
+        except ProfileBusyError as e:
+            raise HTTPException(status_code=409, detail=_BUSY_DETAIL) from e
+    else:
+        success, result = pm.export_profile(name, body.export_dir, body.include_data)
     if success:
         logger.info("API exported profile: %s -> %s", name, result)
         return ExportResponse(success=True, zip_path=result)
@@ -258,17 +287,29 @@ def export_profile(
 @router.post(
     "/import",
     response_model=ImportResponse,
-    responses={400: {"model": ErrorResponse}},
+    responses={400: {"model": ErrorResponse}, 409: {"model": ErrorResponse}},
 )
 def import_profile(
     body: ImportRequest,
     pm: IProfileManager = Depends(get_profile_manager),
+    bl: IBrowserLauncher = Depends(get_browser_launcher),
     bus: EventBus = Depends(get_event_bus),
 ) -> ImportResponse:
     if not pathlib.Path(body.zip_path).is_file():
         raise HTTPException(status_code=400, detail="zip_path is not a file")
 
-    success, result = pm.import_profile(body.zip_path, body.overwrite)
+    from ...services.profile.transfer import read_profile_meta
+
+    meta = read_profile_meta(body.zip_path) or {}
+    target_name = meta.get("name")
+    if isinstance(target_name, str) and target_name and body.overwrite:
+        try:
+            with bl.exclusive(target_name):
+                success, result = pm.import_profile(body.zip_path, body.overwrite)
+        except ProfileBusyError as e:
+            raise HTTPException(status_code=409, detail=_BUSY_DETAIL) from e
+    else:
+        success, result = pm.import_profile(body.zip_path, body.overwrite)
     if success:
         logger.info("API imported profile: %s", result)
         bus.emit()
@@ -369,7 +410,11 @@ def reset_fingerprint(
     """Discard the saved fingerprint; the next launch generates a new device."""
     require_profile(name, pm)
     _require_stopped(name, bl, "resetting the fingerprint")
-    removed = fingerprint.reset(os.path.join(DATA_DIR, name))
+    try:
+        with bl.exclusive(name):
+            removed = fingerprint.reset(os.path.join(DATA_DIR, name))
+    except ProfileBusyError as e:
+        raise HTTPException(status_code=409, detail=_BUSY_DETAIL) from e
     logger.info("API reset fingerprint for %s (existed=%s)", name, removed)
     return SuccessResponse(message=f"Fingerprint reset for '{name}'")
 

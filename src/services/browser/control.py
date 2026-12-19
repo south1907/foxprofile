@@ -9,8 +9,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
 import contextlib
 import os
+import pathlib
 import re
 import secrets
 from typing import Any
@@ -22,11 +24,44 @@ ALLOWED_SCHEMES = ("http", "https", "about")
 MAX_FULL_PAGE_HEIGHT = 16_384
 MAX_TEXT = 40_000
 TOKEN_HEADER = "X-Control-Token"
+# Navigation-induced context destruction (never match "Target closed", which
+# signals a crashed/closed tab or browser and must surface as an error).
 _NAV_DESTROYED = re.compile(
     r"Execution context was destroyed|most likely because of a navigation|"
-    r"Target closed|Frame was detached|navigating frame was detached",
+    r"Frame was detached|navigating frame was detached",
     re.I,
 )
+_BLOCKED_UPLOAD_BASENAMES = frozenset({".env", "profiles.json", "foxlogin.sqlite", "auto-aff.sqlite"})
+
+
+def _safe_filename(suggested: str | None, default: str = "download.bin") -> str:
+    """Strip directory traversal and control characters from a remote download filename."""
+    raw = str(suggested or "").replace("\x00", "").replace("\\", "/")
+    base = raw.rsplit("/", 1)[-1].strip()
+    base = re.sub(r"[\x00-\x1f<>:\"|?*]", "_", base)
+    if not base or base in (".", ".."):
+        return default
+    return base[:200]
+
+
+def _validate_fs_path(raw_path: str, kind: str) -> str:
+    """Normalize a local path and enforce optional FOXPROFILE_ALLOWED_FS_ROOTS."""
+    text = str(raw_path or "").strip()
+    if not text or "\x00" in text:
+        raise ControlError(f"Invalid {kind} path")
+    resolved = pathlib.Path(os.path.abspath(text)).resolve()
+    if kind == "upload" and resolved.name.lower() in _BLOCKED_UPLOAD_BASENAMES:
+        raise ControlError(f"Upload of protected file '{resolved.name}' is not allowed")
+    roots_env = os.environ.get("FOXPROFILE_ALLOWED_FS_ROOTS", "").strip()
+    if roots_env:
+        roots = [
+            pathlib.Path(os.path.abspath(part.strip())).resolve()
+            for part in re.split(r"[;,]+", roots_env)
+            if part.strip()
+        ]
+        if roots and not any(resolved == r or resolved.is_relative_to(r) for r in roots):
+            raise ControlError(f"{kind.capitalize()} path is outside FOXPROFILE_ALLOWED_FS_ROOTS")
+    return str(resolved)
 
 
 class ControlError(Exception):
@@ -314,6 +349,8 @@ class PageController:
                         """(rawText) => {
                             const el = document.activeElement;
                             if (!el || !el.isContentEditable) return false;
+                            const cleanText = () => (el.innerText || el.textContent || '').replace(/[\\u200B-\\u200D\\uFEFF]/g, '');
+                            const before = cleanText();
                             const dt = new DataTransfer();
                             dt.setData('text/plain', String(rawText));
                             const ev = new ClipboardEvent('paste', {
@@ -323,7 +360,8 @@ class PageController:
                                 clipboardData: dt,
                             });
                             el.dispatchEvent(ev);
-                            return Boolean(ev.defaultPrevented);
+                            const after = cleanText();
+                            return Boolean(ev.defaultPrevented) && (after !== before || !String(rawText).trim());
                         }""",
                         text,
                     )
@@ -578,7 +616,7 @@ class PageController:
         raw = paths if isinstance(paths, list) else [paths]
         cleaned: list[str] = []
         for item in raw:
-            path = os.path.abspath(str(item or "").strip())
+            path = _validate_fs_path(str(item or ""), "upload")
             if not path or not os.path.isfile(path):
                 raise ControlError(f"Upload file not found: {item}")
             cleaned.append(path)
@@ -609,14 +647,14 @@ class PageController:
         download: Any,
         save_as: str | None = None,
     ) -> dict[str, Any]:
-        suggested = download.suggested_filename or "download.bin"
+        suggested = _safe_filename(download.suggested_filename, "download.bin")
         url = download.url or ""
         failure = await download.failure()
         if failure:
             raise ControlError(f"Download failed: {failure}")
         if save_as and str(save_as).strip():
             raw_save = str(save_as).strip()
-            dest = os.path.abspath(raw_save.rstrip("/\\"))
+            dest = _validate_fs_path(raw_save.rstrip("/\\"), "download")
             # Directory marker, existing dir, or no file extension → use suggested name.
             looks_like_dir = (
                 raw_save.endswith(("/", "\\"))
@@ -928,7 +966,11 @@ class PageController:
             raise ControlError(f"Invalid parameters for '{action}': {e}") from e
 
 
-def build_app(controller: PageController, token: str) -> web.Application:
+def build_app(
+    controller: PageController,
+    token: str,
+    on_shutdown: Callable[[], None] | None = None,
+) -> web.Application:
     async def handle(request: web.Request) -> web.Response:
         if not secrets.compare_digest(request.headers.get(TOKEN_HEADER, ""), token):
             return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
@@ -947,15 +989,29 @@ def build_app(controller: PageController, token: str) -> web.Application:
                 status=422,
             )
 
+    async def handle_shutdown(request: web.Request) -> web.Response:
+        if not secrets.compare_digest(request.headers.get(TOKEN_HEADER, ""), token):
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        if on_shutdown is not None:
+            on_shutdown()
+        return web.json_response({"ok": True, "stopping": True})
+
     app = web.Application(client_max_size=4 * 1024 * 1024)
     app.router.add_post("/action", handle)
+    app.router.add_post("/shutdown", handle_shutdown)
     return app
 
 
-async def serve(context: Any) -> tuple[web.AppRunner, int, str]:
+async def serve(
+    context: Any,
+    on_shutdown: Callable[[], None] | None = None,
+) -> tuple[web.AppRunner, int, str]:
     """Start the control server for a context. Returns (runner, port, token)."""
     token = secrets.token_urlsafe(24)
-    runner = web.AppRunner(build_app(PageController(context), token), access_log=None)
+    runner = web.AppRunner(
+        build_app(PageController(context), token, on_shutdown=on_shutdown),
+        access_log=None,
+    )
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()

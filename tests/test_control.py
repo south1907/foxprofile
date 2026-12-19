@@ -326,7 +326,7 @@ def test_reload_forward_hover_scroll_zoom_mouse():
     moved = run(c.dispatch("mouse_move", {"x": 10, "y": 20}))
     assert moved["x"] == 10 and page.mouse_pos == (10, 20)
     attr = run(c.dispatch("attribute", {"selector": "a", "name": "href"}))
-    assert attr == {"name": "href", "value": "href-value"}
+    assert attr == {"name": "href", "value": "href-value", "multiple": False}
 
 
 def test_cookies_get_set_and_dialog_arm():

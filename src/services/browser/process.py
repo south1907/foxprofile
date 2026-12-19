@@ -14,17 +14,21 @@ logger = get_logger("browser.process")
 _PROJECT_ROOT = str(pathlib.Path(__file__).parents[3])
 
 
-def runner_command(profile: Profile) -> list[str]:
+PROXY_ENV_VAR = "FOXPROFILE_LAUNCH_PROXY"
+
+
+def runner_command(profile: Profile, *, redact_proxy: bool = False) -> list[str]:
     """The runner for the profile's engine; both speak the same stdout protocol."""
     if profile.engine == "chrome":
         runner = ["-m", "chrome_engine.runner"]
     else:
         runner = [os.path.join(pathlib.Path(__file__).parent, "runner.py")]
+    proxy_arg = "None" if redact_proxy else str(profile.proxy)
     return [
         sys.executable,
         *runner,
         profile.name,
-        str(profile.proxy),
+        proxy_arg,
         profile.os_type,
         profile.timezone or "",
         profile.locale or "",
@@ -32,14 +36,22 @@ def runner_command(profile: Profile) -> list[str]:
 
 
 def spawn_browser(profile: Profile) -> subprocess.Popen:
-    """Spawn the browser subprocess for the given profile."""
+    """Spawn the browser subprocess for the given profile.
+
+    Passes the proxy via environment variable instead of CLI argv so proxy
+    credentials are never exposed in process command-line listings.
+    """
     env = os.environ.copy()
     existing_pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = _PROJECT_ROOT + (
         os.pathsep + existing_pythonpath if existing_pythonpath else ""
     )
+    if profile.proxy:
+        env[PROXY_ENV_VAR] = str(profile.proxy)
+    else:
+        env.pop(PROXY_ENV_VAR, None)
     return subprocess.Popen(
-        runner_command(profile),
+        runner_command(profile, redact_proxy=True),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         cwd=pathlib.Path.cwd(),
@@ -51,19 +63,64 @@ def spawn_browser(profile: Profile) -> subprocess.Popen:
     )
 
 
-def terminate(proc: subprocess.Popen, name: str, timeout: int = 5) -> None:
-    """Gracefully terminate a browser process, force-kill on timeout."""
+def _kill_windows_tree(pid: int) -> bool:
+    """Force-terminate a Windows process and all of its child browser/driver processes."""
+    if sys.platform != "win32" or not pid:
+        return False
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        res = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            creationflags=creationflags,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def terminate(
+    proc: subprocess.Popen,
+    name: str,
+    timeout: int = 5,
+    *,
+    graceful_requested: bool = False,
+) -> None:
+    """Gracefully terminate a browser process, force-killing the process tree on timeout."""
     if proc.poll() is not None:
         return
     try:
-        proc.terminate()
-        try:
-            proc.wait(timeout=timeout)
-            logger.info("Browser %s terminated gracefully", name)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=1)
-            logger.warning("Browser %s force killed after timeout", name)
+        if graceful_requested:
+            try:
+                proc.wait(timeout=timeout)
+                logger.info("Browser %s exited gracefully", name)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        if sys.platform == "win32":
+            # On Windows proc.terminate() hard-kills only the Python wrapper,
+            # leaving Camoufox/Chrome and Playwright driver children orphaned.
+            # Kill the full process tree so profile locks and RAM are released.
+            if not _kill_windows_tree(getattr(proc, "pid", 0)):
+                proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1)
+            logger.info("Browser %s process tree terminated", name)
+        else:
+            proc.terminate()
+            try:
+                proc.wait(timeout=timeout)
+                logger.info("Browser %s terminated gracefully", name)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=1)
+                logger.warning("Browser %s force killed after timeout", name)
     except Exception as e:
         logger.exception("Error terminating browser %s: %s", name, e)
     finally:

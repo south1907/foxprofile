@@ -20,6 +20,9 @@ def check_proxy(
     body: ProxyCheckRequest,
     ps: IProxyService = Depends(get_proxy_service),
 ) -> ProxyCheckResponse:
+    valid, msg = validate_proxy_format(body.proxy or "")
+    if not valid:
+        raise HTTPException(status_code=400, detail=msg)
     ok, message = ps.check_proxy_sync(body.proxy, body.timeout or 10)
     return ProxyCheckResponse(success=ok, message=message)
 

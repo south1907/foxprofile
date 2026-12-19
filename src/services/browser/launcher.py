@@ -95,14 +95,36 @@ class BrowserLauncher:
             return False, "timeout"
         return result.ok, result.error
 
+    def _request_graceful_shutdown(self, endpoint: tuple[int, str] | None) -> bool:
+        """Ask the runner's control server to shut down cleanly (saves tabs & closes browser)."""
+        if endpoint is None:
+            return False
+        port, token = endpoint
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{port}/shutdown",
+            data=b"{}",
+            headers={"Content-Type": "application/json", TOKEN_HEADER: token},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=1.5) as response:
+                return 200 <= response.status < 300
+        except Exception:
+            return False
+
     def shutdown_all(self) -> None:
         with self._lock:
+            items = []
             for name, proc in list(self._active_sessions.items()):
                 notifier = self._stop_notifiers.pop(name, None)
+                endpoint = self._controls.pop(name, None)
                 if notifier:
                     notifier.set()
-                terminate(proc, name)
+                items.append((name, proc, endpoint))
             self._active_sessions.clear()
+        for name, proc, endpoint in items:
+            graceful = self._request_graceful_shutdown(endpoint)
+            terminate(proc, name, timeout=3, graceful_requested=graceful)
         logger.info("All browser sessions terminated")
 
     def start_thread(
@@ -193,16 +215,17 @@ class BrowserLauncher:
                     self._busy.discard(profile.name)
         return True
 
-    def stop_profile(self, profile_name: str, timeout: int = 2) -> bool:
+    def stop_profile(self, profile_name: str, timeout: int = 4) -> bool:
         with self._lock:
             if profile_name not in self._active_sessions:
                 return False
             proc = self._active_sessions.pop(profile_name)
             notifier = self._stop_notifiers.pop(profile_name, None)
-            self._controls.pop(profile_name, None)
+            endpoint = self._controls.pop(profile_name, None)
         if notifier:
             notifier.set()
-        terminate(proc, profile_name, timeout)
+        graceful = self._request_graceful_shutdown(endpoint)
+        terminate(proc, profile_name, timeout, graceful_requested=graceful)
         logger.info("Stopped browser for profile: %s", profile_name)
         return True
 
@@ -230,10 +253,22 @@ class BrowserLauncher:
         )
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                body = json.loads(response.read())
+                raw_body = response.read()
+                try:
+                    body = json.loads(raw_body)
+                except ValueError as e:
+                    raise BrowserControlError(
+                        f"Invalid JSON response from browser control: {raw_body[:200]!r}",
+                        status=502,
+                    ) from e
         except urllib.error.HTTPError as e:
-            body = json.loads(e.read() or b"{}")
-            raise BrowserControlError(body.get("error", f"HTTP {e.code}"), status=e.code) from e
+            raw_err = e.read() or b""
+            try:
+                body = json.loads(raw_err or b"{}")
+                message = body.get("error", f"HTTP {e.code}")
+            except ValueError:
+                message = raw_err.decode("utf-8", errors="replace")[:300].strip() or f"HTTP {e.code}"
+            raise BrowserControlError(message, status=e.code) from e
         except (urllib.error.URLError, TimeoutError) as e:
             raise BrowserControlError(f"Browser did not respond: {e}", status=504) from e
         return body["result"]

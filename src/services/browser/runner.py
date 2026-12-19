@@ -176,6 +176,8 @@ async def run_browser(
     timezone: str = "",
     locale: str = "",
 ) -> int:
+    if not proxy_str or proxy_str == "None":
+        proxy_str = os.environ.pop("FOXPROFILE_LAUNCH_PROXY", "") or proxy_str
     profile_dir = os.path.join(os.getcwd(), DATA_DIR, profile_name)
     downloads_dir = os.path.join(profile_dir, "downloads")
     os.makedirs(downloads_dir, exist_ok=True)
@@ -243,7 +245,7 @@ async def run_browser(
             context.on("page", watch)
             context.on("close", lambda: close_event.set())
 
-            control_runner, port, token = await control.serve(context)
+            control_runner, port, token = await control.serve(context, on_shutdown=_shutdown.set)
             # CONTROL must precede BROWSER_STARTED: the launcher reports the
             # profile ready on BROWSER_STARTED and callers may control it at once.
             _safe_print(f"CONTROL:{port}:{token}")

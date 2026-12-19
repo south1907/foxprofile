@@ -77,6 +77,8 @@ async def run_browser(
     timezone: str = "",
     locale: str = "",
 ) -> int:
+    if not proxy_str or proxy_str == "None":
+        proxy_str = os.environ.pop("FOXPROFILE_LAUNCH_PROXY", "") or proxy_str
     profile_dir = os.path.join(os.getcwd(), DATA_DIR, profile_name)
     proxy = proxy_str if proxy_str and proxy_str != "None" else None
     engine = ChromeEngine(
@@ -125,7 +127,7 @@ async def run_browser(
         context.on("page", watch)
         context.on("close", lambda _: close_event.set())
 
-        control_runner, port, token = await control.serve(context)
+        control_runner, port, token = await control.serve(context, on_shutdown=_shutdown.set)
         # CONTROL must precede BROWSER_STARTED (see the Camoufox runner).
         _say(f"CONTROL:{port}:{token}")
         _say("BROWSER_STARTED")

@@ -1,7 +1,11 @@
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import pathlib
 from datetime import datetime
+
+MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB per file
+LOG_BACKUP_COUNT = 5
 
 
 def setup_logging(
@@ -19,7 +23,12 @@ def setup_logging(
     if logger.handlers:
         return logger
 
-    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    file_handler = RotatingFileHandler(
+        log_path,
+        maxBytes=MAX_LOG_BYTES,
+        backupCount=LOG_BACKUP_COUNT,
+        encoding="utf-8",
+    )
     file_handler.setLevel(log_level)
 
     console_handler = logging.StreamHandler()

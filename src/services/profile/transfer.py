@@ -16,6 +16,11 @@ from ..browser.fingerprint import IDENTITY_FILES
 
 logger = get_logger("profile.transfer")
 
+MAX_META_BYTES = 1 * 1024 * 1024        # 1 MB for profile.json
+MAX_IMPORT_FILES = 25_000               # Cap archive entry count (zip bomb guard)
+MAX_IMPORT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB uncompressed extraction cap
+_COPY_CHUNK = 64 * 1024
+
 
 def export_to_zip(
     profile: Profile,
@@ -60,6 +65,9 @@ def read_profile_meta(zip_path: str) -> dict | None:
     """profile.json of an archive without extracting anything, or None if unreadable."""
     try:
         with zipfile.ZipFile(zip_path, "r") as zipf:
+            info = zipf.getinfo("profile.json")
+            if info.file_size > MAX_META_BYTES:
+                return None
             return json.loads(zipf.read("profile.json"))
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
         return None
@@ -79,6 +87,9 @@ def import_from_zip(
             if "profile.json" not in zipf.namelist():
                 return False, "Invalid profile archive (missing profile.json)"
 
+            meta_info = zipf.getinfo("profile.json")
+            if meta_info.file_size > MAX_META_BYTES:
+                return False, "Invalid profile archive (profile.json too large)"
             profile_data = json.loads(zipf.read("profile.json"))
             name = profile_data.get("name")
 
@@ -99,19 +110,27 @@ def import_from_zip(
                 else "camoufox",
             )
 
-            data_files = [f for f in zipf.namelist() if f.startswith("data/")]
-            if data_files:
+            data_infos = [
+                info
+                for info in zipf.infolist()
+                if info.filename.startswith("data/") and not info.is_dir()
+            ]
+            if len(data_infos) > MAX_IMPORT_FILES:
+                return False, f"Archive exceeds maximum file count ({MAX_IMPORT_FILES})"
+            declared_bytes = sum(max(0, info.file_size) for info in data_infos)
+            if declared_bytes > MAX_IMPORT_BYTES:
+                return False, "Archive exceeds maximum uncompressed size limit"
+
+            if data_infos:
                 profile_data_dir = os.path.join(data_dir, name)
                 root = pathlib.Path(profile_data_dir).resolve()
                 root.mkdir(exist_ok=True, parents=True)
 
-                for file in data_files:
-                    if file.endswith("/"):
-                        continue
-                    target_path = os.path.join(
-                        profile_data_dir,
-                        os.path.relpath(file, "data"),
-                    )
+                written_total = 0
+                for info in data_infos:
+                    file = info.filename
+                    rel = os.path.relpath(file, "data")
+                    target_path = os.path.join(profile_data_dir, rel)
                     # Reject entries such as data/../../evil that would be
                     # written outside the profile's own directory.
                     if not pathlib.Path(target_path).resolve().is_relative_to(root):
@@ -120,8 +139,17 @@ def import_from_zip(
                         exist_ok=True,
                         parents=True,
                     )
-                    with zipf.open(file) as src, open(target_path, "wb") as dst:
-                        dst.write(src.read())
+                    with zipf.open(info) as src, open(target_path, "wb") as dst:
+                        while True:
+                            chunk = src.read(_COPY_CHUNK)
+                            if not chunk:
+                                break
+                            written_total += len(chunk)
+                            if written_total > MAX_IMPORT_BYTES:
+                                dst.close()
+                                pathlib.Path(target_path).unlink(missing_ok=True)
+                                return False, "Archive exceeds maximum uncompressed size limit"
+                            dst.write(chunk)
 
             logger.info("Imported profile from zip: %s", name)
             return True, profile
