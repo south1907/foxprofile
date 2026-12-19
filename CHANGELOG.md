@@ -4,6 +4,37 @@
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-14
+
+### Sửa
+- Chrome engine: gỡ được danh sách `--disable-features` của Playwright 1.53 trở lên. Playwright đổi cách khai báo danh sách (thành hàm, rồi nằm trong `coreBundle.js`) nên bộ đọc cũ trả về rỗng và cờ này lọt qua: fingerprint.com gọi trình duyệt là "bad bot (chromium_automation)" ở mọi lượt chạy, và tắt lưu trữ phân vùng bên thứ ba, nâng cấp HTTPS. Bộ đọc nay hiểu các dạng đã biết; đọc không được thì engine ghi đè bằng `--disable-features=` rỗng và báo cảnh báo thay vì âm thầm để lọt. Test đọc thẳng driver Playwright đang cài (không cần browser) nên lần sau Playwright đổi định dạng là CI đỏ. Ghim `playwright>=1.53,<1.63` trong `requirements.txt`.
+- Chrome engine, headless trên macOS: bỏ `--use-angle` rỗng của Playwright (làm tắt GPU: không WebGL/WebGPU, canvas vẽ bằng phần mềm, probe báo `webgl_unavailable`) và `--enable-use-zoom-for-dsf=false`; dùng `--use-angle=metal`. Canvas của cùng một profile nay giống nhau giữa chạy có cửa sổ và headless; fingerprint.com không còn báo máy ảo ở headless.
+- Chrome engine, locale qua proxy: IP của quốc gia có một ngôn ngữ chiếm ít nhất nửa dân số lấy ngôn ngữ đó ở lần chọn đầu (IP Mỹ → `en-US`, trước đây khoảng 1/11 lần ra `es-US`), cả Camoufox lẫn Chrome. Vẫn chọn một lần theo quốc gia rồi giữ; profile đã có `geo_locale.json` giữ nguyên.
+
+### Thay đổi
+- Chrome engine, persona macOS: có màn hình Retina riêng (kích thước kiểu MacBook, thanh menu, DPR 2) lưu trong `chrome_persona.json`; persona cũ chưa có các trường này nhận màn hình suy ra từ seed của nó. Headless khai đúng màn hình đó, kèm vùng làm việc (`availHeight` không còn bằng `height`; persona Windows trừ taskbar 40px); có cửa sổ thì ép DPR 2 (kích thước vẫn là của màn hình thật, vì fork bỏ qua `--screen-info` khi có cửa sổ).
+- Chrome engine, proxy bridge loopback chỉ phục vụ kết nối từ tiến trình chạy engine và tiến trình con của nó (trình duyệt), nhận ra qua cổng nguồn của socket bằng `psutil`; chương trình khác trên máy không mượn được proxy của profile đang mở nữa. Không nhận ra được chính mình lúc khởi động thì bỏ kiểm tra và cảnh báo; `ChromeEngine(restrict_bridge=False)` để tắt. Thêm phụ thuộc `psutil>=5.9`.
+- `probe.check()` báo thêm ở mức cảnh báo: `measureText` ≈ 0, WebGPU lộ GPU thật, giọng đọc của máy chủ, font lõi thiếu hoặc của hệ điều hành khác, Widevine, `availHeight` bằng `height`; và lỗi `device_pixel_ratio` khi lệch persona. `python -m chrome_engine probe` in riêng "known limit" và chỉ thoát mã 1 khi có lỗi.
+
+### Tài liệu
+- `chrome_engine/README.md`, `README.md`, `README.vi.md`: cập nhật Giới hạn đã biết theo kết quả rà soát 11/12/2026 (headless không còn "0 issue" như cũ, `measureText`, WebGPU, giọng đọc, Visitor ID trùng khi chung IP → mỗi profile một proxy, trên Mac chỉ dùng persona macOS) và bảng kết quả đo trước/sau.
+
+### Phụ thuộc
+- Ghim `camoufox[geoip]>=0.5.9,<0.5.11`. Bản 0.5.11 (chỉ cài được trên Python 3.11 trở lên) chuyển thành lớp vỏ của gói mới `camoucore`, đổi cấu trúc module nên FoxProfile không chạy được (`No module named 'camoufox.virtdisplay'`), và bật mặc định telemetry gửi thống kê anti-bot kèm tên miền nhà cung cấp proxy về server của Camoufox.
+
+## [2.5.0] - 2026-11-25
+
+### Thêm
+- App desktop và web panel có thêm link "Buy me a coffee" ở cuối thanh bên cùng dòng phiên bản, bản quyền và giấy phép (bấm vào mở trang GitHub). Đây chỉ là link, không tải gì từ mạng cho tới khi người dùng bấm. Khi khởi động, server mode và app desktop in thêm một dòng link ủng hộ.
+
+## [2.4.1] - 2026-11-18
+
+### Sửa
+- CI: kiểm tra timezone của Chrome engine không còn báo sai khi hệ điều hành dùng tz database mới (Linux gần đây đã bỏ các tên cũ như `Asia/Saigon`, `Asia/Calcutta`, `Europe/Kiev`). Các tên cũ được quy về tên chuẩn trước khi so sánh, không còn phụ thuộc hệ thống còn giữ tên cũ hay không.
+
+### Phụ thuộc
+- Nâng `camoufox` lên `>=0.5.9`, `tzdata` lên `>=2026.6`; `flet` lên `>=1.1.2` (đã chạy thử app desktop với bản mới). Dev: `pytest` `>=9.2.0`, `ruff` `>=0.17.4`.
+
 ## [2.4.0] - 2026-10-30
 
 ### Thay đổi
@@ -67,7 +98,10 @@
 
 Phát hành đầu tiên của FoxProfile: vân tay cố định theo profile, proxy riêng, xuất/nhập cookie (JSON và Netscape), REST API, giao diện tiếng Việt/tiếng Anh.
 
-[Unreleased]: https://github.com/chienbm98/foxprofile/compare/v2.4.0...HEAD
+[Unreleased]: https://github.com/chienbm98/foxprofile/compare/v2.6.0...HEAD
+[2.6.0]: https://github.com/chienbm98/foxprofile/compare/v2.5.0...v2.6.0
+[2.5.0]: https://github.com/chienbm98/foxprofile/compare/v2.4.1...v2.5.0
+[2.4.1]: https://github.com/chienbm98/foxprofile/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/chienbm98/foxprofile/compare/v2.3.1...v2.4.0
 [2.3.1]: https://github.com/chienbm98/foxprofile/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/chienbm98/foxprofile/compare/v2.2.0...v2.3.0
