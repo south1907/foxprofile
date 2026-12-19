@@ -48,10 +48,29 @@ _MAC_DISPLAYS: list[tuple[tuple[int, int, int], float]] = [
     ((1920, 1080, 25), 0.05),  # 4K external set to "looks like 1080p"
 ]
 MAC_SCALE = 2
-# Work-area insets (CSS pixels) of a Windows desktop at 100%: the 40px taskbar.
+# Work-area insets (CSS pixels) of a Windows desktop at 100%: 40px (Win10) / 48px (Win11).
 WINDOWS_TASKBAR = 40
+WINDOWS_11_TASKBAR = 48
+LINUX_PANEL = 28
 
-_LOCALE = re.compile(r"^[a-z]{2,3}(-[A-Z]{2})?$")
+# Common desktop resolutions for Windows and Linux headless diversity.
+# (width, height, scale, weight)
+_WINDOWS_DISPLAYS: list[tuple[tuple[int, int, float], float]] = [
+    ((1920, 1080, 1), 0.45),
+    ((1536, 864, 1.25), 0.20),
+    ((1366, 768, 1), 0.15),
+    ((1440, 900, 1), 0.10),
+    ((2560, 1440, 1), 0.10),
+]
+_LINUX_DISPLAYS: list[tuple[tuple[int, int, float], float]] = [
+    ((1920, 1080, 1), 0.55),
+    ((1440, 900, 1), 0.15),
+    ((1600, 900, 1), 0.15),
+    ((2560, 1440, 1), 0.15),
+]
+
+# Full BCP-47 language[-Script][-REGION] (matches src/utils/validation.py: zh-Hant-TW, es-419, vi-VN)
+_LOCALE = re.compile(r"^[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|\d{3}))?$")
 _VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 
 # How well a persona OS can be presented on a host OS. fingerprint-chromium
@@ -80,12 +99,13 @@ class PersonaError(ValueError):
 
 @dataclass(frozen=True)
 class Display:
-    """A screen in CSS pixels. `top_inset` is the menu bar (macOS); `scale` the pixel ratio."""
+    """A screen in CSS pixels. `top_inset` is the menu bar (macOS); `bottom_inset` taskbar; `scale` DPR."""
 
     width: int
     height: int
     top_inset: int = 0
     scale: float = 1
+    bottom_inset: int = 0
 
     @property
     def scale_arg(self) -> str:
@@ -98,6 +118,24 @@ def mac_display(seed: int) -> Display:
     weights = [wt for _, wt in _MAC_DISPLAYS]
     w, h, bar = Random(f"{seed}:display").choices(sizes, weights=weights, k=1)[0]
     return Display(w, h, bar, MAC_SCALE)
+
+
+def windows_display(seed: int, platform_version: str = "15.0.0") -> Display:
+    """Deterministic Windows screen + taskbar height (48px on Win11 >=15.x, 40px on Win10)."""
+    sizes = [d for d, _ in _WINDOWS_DISPLAYS]
+    weights = [wt for _, wt in _WINDOWS_DISPLAYS]
+    w, h, scale = Random(f"{seed}:win_display").choices(sizes, weights=weights, k=1)[0]
+    major = int(platform_version.split(".", 1)[0]) if platform_version else 15
+    taskbar = WINDOWS_11_TASKBAR if major >= 15 else WINDOWS_TASKBAR
+    return Display(w, h, top_inset=0, scale=scale, bottom_inset=taskbar)
+
+
+def linux_display(seed: int) -> Display:
+    """Deterministic Linux desktop screen + top panel inset."""
+    sizes = [d for d, _ in _LINUX_DISPLAYS]
+    weights = [wt for _, wt in _LINUX_DISPLAYS]
+    w, h, scale = Random(f"{seed}:linux_display").choices(sizes, weights=weights, k=1)[0]
+    return Display(w, h, top_inset=LINUX_PANEL, scale=scale, bottom_inset=0)
 
 
 @dataclass(frozen=True)
@@ -119,6 +157,7 @@ class Persona:
     screen_height: int | None = None
     screen_top_inset: int | None = None
     device_scale_factor: float | None = None
+    screen_bottom_inset: int | None = None
 
     def __post_init__(self) -> None:
         validate(self)
@@ -136,6 +175,7 @@ class Persona:
                 self.screen_height,
                 self.screen_top_inset or 0,
                 self.device_scale_factor or (MAC_SCALE if self.platform == "macos" else 1),
+                self.screen_bottom_inset or 0,
             )
         if self.platform == "macos":
             return mac_display(self.seed)
@@ -194,6 +234,11 @@ def validate(p: Persona) -> None:
         or not 0 <= p.screen_top_inset < (p.screen_height or 0) // 2
     ):
         raise PersonaError("screen_top_inset must be a small non-negative integer")
+    if p.screen_bottom_inset is not None and (
+        not isinstance(p.screen_bottom_inset, int)
+        or not 0 <= p.screen_bottom_inset < (p.screen_height or 0) // 2
+    ):
+        raise PersonaError("screen_bottom_inset must be a small non-negative integer")
     if p.device_scale_factor is not None and not (
         isinstance(p.device_scale_factor, (int, float)) and 1 <= p.device_scale_factor <= 4
     ):
@@ -212,8 +257,14 @@ def _check_timezone(name: str) -> None:
 def accept_languages(locale: str) -> str:
     """The language list a browser set to `locale` typically sends: vi-VN,vi,en-US,en."""
     langs = [locale]
-    base = locale.split("-")[0]
-    if base != locale:
+    parts = locale.split("-")
+    if len(parts) == 3:
+        # Preserve intermediate script subtag, e.g. zh-Hant-TW -> zh-Hant-TW,zh-Hant,zh,en-US,en
+        script_tag = f"{parts[0]}-{parts[1]}"
+        if script_tag not in langs:
+            langs.append(script_tag)
+    base = parts[0]
+    if base not in langs:
         langs.append(base)
     if base != "en":
         langs += ["en-US", "en"]
@@ -231,6 +282,8 @@ def generate(
     brand: str = "Chrome",
     timezone: str | None = None,
     locale: str | None = None,
+    *,
+    vary_screen: bool = False,
 ) -> Persona:
     """A new persona. The same seed and platform always give the same persona."""
     if platform not in PLATFORMS:
@@ -253,6 +306,26 @@ def generate(
             screen_width=d.width,
             screen_height=d.height,
             screen_top_inset=d.top_inset,
+            device_scale_factor=d.scale,
+        )
+    elif vary_screen and platform == "windows":
+        d = windows_display(seed, persona.platform_version)
+        persona = replace(
+            persona,
+            screen_width=d.width,
+            screen_height=d.height,
+            screen_top_inset=d.top_inset,
+            screen_bottom_inset=d.bottom_inset,
+            device_scale_factor=d.scale,
+        )
+    elif vary_screen and platform == "linux":
+        d = linux_display(seed)
+        persona = replace(
+            persona,
+            screen_width=d.width,
+            screen_height=d.height,
+            screen_top_inset=d.top_inset,
+            screen_bottom_inset=d.bottom_inset,
             device_scale_factor=d.scale,
         )
     return persona

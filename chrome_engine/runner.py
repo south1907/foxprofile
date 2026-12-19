@@ -20,9 +20,11 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from chrome_engine import fetch
+from chrome_engine import persona as personas
 from chrome_engine.engine import ChromeEngine
 from src.core.config import DATA_DIR, HEADLESS, RESTORE_TABS
 from src.services.browser import control, session
+from src.services.browser import display as xvfb
 from src.services.browser.runner import restore_tabs, snapshot_tabs
 
 _shutdown = asyncio.Event()
@@ -66,8 +68,37 @@ async def ensure_installed() -> None:
 
 
 def _headless() -> bool:
-    # "virtual" means a hidden Xvfb display for Camoufox; Chrome runs headless instead.
-    return HEADLESS in (True, "virtual")
+    return HEADLESS is True
+
+
+def _use_virtual_display() -> bool:
+    return HEADLESS == "virtual" and sys.platform.startswith("linux")
+
+
+def _maybe_vary_screen_persona(profile_dir: str, os_type: str, timezone: str, locale: str) -> personas.Persona | None:
+    if os.getenv("FOXPROFILE_VARY_HEADLESS_SCREEN", "").strip().lower() not in ("1", "true", "yes"):
+        return None
+    if os_type == "macos":
+        return None
+    p = personas.load_or_create(profile_dir, os_type, timezone=timezone, locale=locale)
+    if p.screen_width is None:
+        from dataclasses import replace as _replace
+
+        d = (
+            personas.windows_display(p.seed, p.platform_version)
+            if os_type == "windows"
+            else personas.linux_display(p.seed)
+        )
+        p = _replace(
+            p,
+            screen_width=d.width,
+            screen_height=d.height,
+            screen_top_inset=d.top_inset,
+            screen_bottom_inset=d.bottom_inset,
+            device_scale_factor=d.scale,
+        )
+        personas.save(profile_dir, p)
+    return p
 
 
 async def run_browser(
@@ -81,11 +112,33 @@ async def run_browser(
         proxy_str = os.environ.pop("FOXPROFILE_LAUNCH_PROXY", "") or proxy_str
     profile_dir = os.path.join(os.getcwd(), DATA_DIR, profile_name)
     proxy = proxy_str if proxy_str and proxy_str != "None" else None
+
+    virtual_display = None
+    headless_flag = _headless()
+    if HEADLESS == "virtual":
+        if _use_virtual_display():
+            try:
+                from camoufox.virtdisplay import VirtualDisplay
+
+                await asyncio.to_thread(xvfb.sweep_stale)
+                virtual_display = VirtualDisplay()
+                disp_id = virtual_display.get()
+                xvfb.record(virtual_display.proc.pid, disp_id)
+                os.environ["DISPLAY"] = disp_id
+                headless_flag = False
+            except Exception as e:
+                _say(f"Warning: VirtualDisplay unavailable for Chrome ({e}); falling back to headless")
+                headless_flag = True
+        else:
+            headless_flag = True
+
+    varied_persona = _maybe_vary_screen_persona(profile_dir, os_type, timezone, locale)
     engine = ChromeEngine(
         profile_dir,
         platform=os_type,
+        persona=varied_persona,
         proxy=proxy,
-        headless=_headless(),
+        headless=headless_flag,
         # "" keeps the timezone / locale following the proxy's exit IP.
         timezone=timezone,
         locale=locale,
@@ -97,10 +150,16 @@ async def run_browser(
     except asyncio.CancelledError:
         _say("LAUNCH_CANCELLED")
         await engine.stop()
+        if virtual_display is not None:
+            virtual_display.kill()
+            xvfb.clear()
         return 1
     except Exception as e:
         _say(f"LAUNCH_FAILED: {type(e).__name__}: {_compact(e)}")
         await engine.stop()
+        if virtual_display is not None:
+            virtual_display.kill()
+            xvfb.clear()
         return 1
 
     try:
@@ -155,6 +214,9 @@ async def run_browser(
         return 0
     finally:
         await engine.stop()
+        if virtual_display is not None:
+            virtual_display.kill()
+            xvfb.clear()
 
 
 async def _async_main(argv: list[str]) -> int:

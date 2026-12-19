@@ -1,8 +1,7 @@
 import logging
-from logging.handlers import RotatingFileHandler
 import os
 import pathlib
-from datetime import datetime
+from logging.handlers import RotatingFileHandler
 
 MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB per file
 LOG_BACKUP_COUNT = 5
@@ -14,8 +13,7 @@ def setup_logging(
 ) -> logging.Logger:
     pathlib.Path(log_dir).mkdir(exist_ok=True, parents=True)
 
-    log_filename = datetime.now().strftime("foxprofile_%Y%m%d.log")
-    log_path = os.path.join(log_dir, log_filename)
+    log_path = os.path.join(log_dir, "foxprofile.log")
 
     logger = logging.getLogger("foxprofile")
     logger.setLevel(log_level)

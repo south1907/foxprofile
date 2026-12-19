@@ -74,6 +74,31 @@ def _require_geo(timezone: str | None, locale: str | None) -> None:
             raise HTTPException(status_code=400, detail=msg)
 
 
+def _validate_chrome_profile(os_type: str, proxy: str | None) -> None:
+    if proxy and proxy.strip().lower().startswith(("socks4://", "socks4a://")):
+        raise HTTPException(
+            status_code=400,
+            detail="Chrome engine does not support socks4 proxies; use http, https, or socks5",
+        )
+    try:
+        from chrome_engine.persona import UNSUPPORTED, WARN, compatibility
+        from chrome_engine.release import host_os
+
+        host = host_os()
+        level, reason = compatibility(host, os_type)
+        if level == UNSUPPORTED:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Chrome {os_type} persona is unsupported on {host}: {reason}",
+            )
+        if level == WARN:
+            logger.warning("Chrome %s persona on %s host: %s", os_type, host, reason)
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+
 @router.get("", response_model=ProfileListResponse)
 def list_profiles(
     pm: IProfileManager = Depends(get_profile_manager),
@@ -106,6 +131,8 @@ def create_profile(
         valid, msg = validate_proxy_format(body.proxy)
         if not valid:
             raise HTTPException(status_code=400, detail=msg)
+    if body.engine == "chrome":
+        _validate_chrome_profile(body.os_type, body.proxy)
 
     if not pm.add_profile(
         body.name,
@@ -182,6 +209,8 @@ def update_profile(
         valid, msg = validate_proxy_format(new_proxy)
         if not valid:
             raise HTTPException(status_code=400, detail=msg)
+    if profile.engine == "chrome":
+        _validate_chrome_profile(new_os, new_proxy)
 
     if new_name != name:
         try:
@@ -266,18 +295,24 @@ def export_profile(
     bl: IBrowserLauncher = Depends(get_browser_launcher),
 ) -> ExportResponse:
     require_profile(name, pm)
-    if not pathlib.Path(body.export_dir).is_dir():
+    from ...utils.security import validate_fs_path
+
+    try:
+        export_dir = validate_fs_path(body.export_dir, "export")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not pathlib.Path(export_dir).is_dir():
         raise HTTPException(status_code=400, detail="export_dir is not a directory")
 
     if body.include_data:
         _require_stopped(name, bl, "exporting profile data")
         try:
             with bl.exclusive(name):
-                success, result = pm.export_profile(name, body.export_dir, body.include_data)
+                success, result = pm.export_profile(name, export_dir, body.include_data)
         except ProfileBusyError as e:
             raise HTTPException(status_code=409, detail=_BUSY_DETAIL) from e
     else:
-        success, result = pm.export_profile(name, body.export_dir, body.include_data)
+        success, result = pm.export_profile(name, export_dir, body.include_data)
     if success:
         logger.info("API exported profile: %s -> %s", name, result)
         return ExportResponse(success=True, zip_path=result)
@@ -295,21 +330,27 @@ def import_profile(
     bl: IBrowserLauncher = Depends(get_browser_launcher),
     bus: EventBus = Depends(get_event_bus),
 ) -> ImportResponse:
-    if not pathlib.Path(body.zip_path).is_file():
+    from ...utils.security import validate_fs_path
+
+    try:
+        zip_path = validate_fs_path(body.zip_path, "import")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    if not pathlib.Path(zip_path).is_file():
         raise HTTPException(status_code=400, detail="zip_path is not a file")
 
     from ...services.profile.transfer import read_profile_meta
 
-    meta = read_profile_meta(body.zip_path) or {}
+    meta = read_profile_meta(zip_path) or {}
     target_name = meta.get("name")
     if isinstance(target_name, str) and target_name and body.overwrite:
         try:
             with bl.exclusive(target_name):
-                success, result = pm.import_profile(body.zip_path, body.overwrite)
+                success, result = pm.import_profile(zip_path, body.overwrite)
         except ProfileBusyError as e:
             raise HTTPException(status_code=409, detail=_BUSY_DETAIL) from e
     else:
-        success, result = pm.import_profile(body.zip_path, body.overwrite)
+        success, result = pm.import_profile(zip_path, body.overwrite)
     if success:
         logger.info("API imported profile: %s", result)
         bus.emit()

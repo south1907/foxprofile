@@ -134,7 +134,7 @@ async () => {
   const candidates = await new Promise((resolve) => {
     const out = [];
     try {
-      const pc = new RTCPeerConnection({iceServers: []});
+      const pc = new RTCPeerConnection({iceServers: %ICE_SERVERS%});
       pc.createDataChannel('probe');
       pc.onicecandidate = (e) => { if (!e.candidate) resolve(out); else out.push(e.candidate.candidate); };
       pc.createOffer().then((o) => pc.setLocalDescription(o));
@@ -285,24 +285,45 @@ class ProbeServer:
         body = (
             "<!doctype html><html><head><title>probe</title></head><body><p>probe</p></body></html>"
         )
-        return web.Response(text=body, content_type="text/html")
+        return web.Response(
+            text=body,
+            content_type="text/html",
+            headers={
+                "Accept-CH": (
+                    "Sec-CH-UA-Platform-Version, Sec-CH-UA-Arch, "
+                    "Sec-CH-UA-Bitness, Sec-CH-UA-Model, Sec-CH-UA-Full-Version-List"
+                ),
+            },
+        )
 
     async def _dump(self, request: web.Request) -> web.Response:
+        self.headers[request.path] = {k.lower(): v for k, v in request.headers.items()}
         return web.json_response(self.headers)
 
 
-async def collect(context: Any, page: Any = None) -> dict[str, Any]:
+async def collect(
+    context: Any,
+    page: Any = None,
+    *,
+    stun_servers: list[str] | None = None,
+) -> dict[str, Any]:
     """Everything `check` needs, read from a page of `context`."""
+    ice_servers = [{"urls": stun_servers}] if stun_servers else []
+    script = _PROBE_JS.replace("%ICE_SERVERS%", json.dumps(ice_servers))
     async with ProbeServer() as server:
         own_page = page is None
         page = page or await context.new_page()
         try:
             await page.goto(server.url + "/", wait_until="load")
-            result = await page.evaluate(_PROBE_JS)
+            # Second navigation picks up high-entropy Client Hints requested via Accept-CH.
+            await page.goto(server.url + "/blank", wait_until="load")
+            result = await page.evaluate(script)
         finally:
             if own_page:
                 await page.close()
-        result["headers"] = server.headers.get("/", {})
+        merged_headers = dict(server.headers.get("/", {}))
+        merged_headers.update(server.headers.get("/blank", {}))
+        result["headers"] = merged_headers
         return result
 
 
@@ -495,6 +516,19 @@ def check(persona: Persona, fp: dict[str, Any]) -> list[Issue]:
     )
     brands = [b.get("brand") for b in ua_data.get("brands") or []]
     expect(_BRAND[persona.brand] in brands, "brand", f"brands are {brands}")
+    if "bitness" in ua_data and ua_data.get("bitness"):
+        expect(
+            ua_data["bitness"] in ("64", "32"),
+            "uadata_bitness",
+            f"userAgentData.bitness is {ua_data.get('bitness')!r}",
+        )
+    if "architecture" in ua_data and ua_data.get("architecture"):
+        expected_arches = {"x86", "arm"} if persona.platform == "macos" else {"x86", "arm"}
+        expect(
+            ua_data["architecture"] in expected_arches,
+            "uadata_architecture",
+            f"userAgentData.architecture is {ua_data.get('architecture')!r}",
+        )
 
     headers = fp.get("headers") or {}
     expect(
@@ -507,6 +541,13 @@ def check(persona: Persona, fp: dict[str, Any]) -> list[Issue]:
         "header_platform",
         f"Sec-CH-UA-Platform is {headers.get('sec-ch-ua-platform')!r}",
     )
+    if headers.get("sec-ch-ua-platform-version"):
+        expect(
+            headers["sec-ch-ua-platform-version"] == json.dumps(persona.platform_version),
+            "header_platform_version",
+            f"Sec-CH-UA-Platform-Version is {headers['sec-ch-ua-platform-version']!r}, "
+            f"persona has {persona.platform_version!r}",
+        )
     expect(
         _BRAND[persona.brand] in headers.get("sec-ch-ua", ""),
         "header_brand",

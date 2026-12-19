@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 class NavigateRequest(BaseModel):
     url: str
     wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] = "load"
+    timeout: int | None = Field(default=None, ge=100, le=300_000)
 
 
 class ClickRequest(BaseModel):
@@ -20,6 +21,7 @@ class ClickRequest(BaseModel):
         False,
         description="Bypass actionability checks (useful when overlays intercept pointer events)",
     )
+    humanize: bool = Field(False, description="Move cursor along Bezier curve with random offset")
 
 
 class TypeRequest(BaseModel):
@@ -29,25 +31,32 @@ class TypeRequest(BaseModel):
     clear: bool = Field(True, description="Replace the field's value instead of appending")
     timeout: int = Field(10_000, ge=100, le=120_000)
     delay: int = Field(0, ge=0, le=2_000, description="Delay between keystrokes in ms")
+    humanize: bool = Field(False, description="Human-like click and randomized keystroke timing")
 
 
 class PressRequest(BaseModel):
     key: str = Field(description="Key name such as Enter, Tab, Escape, Control+A")
     selector: str | None = None
+    timeout: int | None = Field(default=None, ge=100, le=120_000)
 
 
 class ClickAtRequest(BaseModel):
     x: float = Field(ge=0, description="Viewport X in CSS pixels, as on a screenshot")
     y: float = Field(ge=0, description="Viewport Y in CSS pixels, as on a screenshot")
+    button: Literal["left", "right", "middle"] = "left"
+    click_count: int = Field(1, ge=1, le=5)
+    humanize: bool = False
 
 
 class KeyboardTypeRequest(BaseModel):
     text: str = Field(max_length=20_000)
+    humanize: bool = False
 
 
 class WaitRequest(BaseModel):
     selector: str
     timeout: int = Field(15_000, ge=100, le=120_000)
+    state: Literal["visible", "attached", "hidden", "detached"] | None = None
 
 
 class EvaluateRequest(BaseModel):
@@ -91,10 +100,17 @@ class WaitDownloadRequest(BaseModel):
         max_length=2_000,
         description="Optional element to click while waiting (atomic expect_download)",
     )
+    drain_extra: bool = Field(
+        False,
+        description="Discard extra sibling downloads queued from the same click burst",
+    )
 
 
 class TabNewRequest(BaseModel):
     url: str | None = None
+    wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] = "load"
+    active: bool = True
+    timeout: int | None = Field(default=None, ge=100, le=300_000)
 
 
 class HoverRequest(BaseModel):
@@ -136,6 +152,7 @@ class HandleDialogRequest(BaseModel):
         le=120_000,
         description="0 = arm one-shot handler; >0 = wait for dialog up to timeout ms",
     )
+    persistent: bool = Field(False, description="Keep auto-handling all future dialogs across tabs")
 
 
 class ZoomRequest(BaseModel):
@@ -146,10 +163,12 @@ class MouseMoveRequest(BaseModel):
     x: float = Field(ge=0)
     y: float = Field(ge=0)
     steps: int = Field(1, ge=1, le=100)
+    humanize: bool = False
 
 
 class ReloadRequest(BaseModel):
     wait_until: Literal["load", "domcontentloaded", "networkidle", "commit"] = "load"
+    timeout: int | None = Field(default=None, ge=100, le=300_000)
 
 
 class ElementsRequest(BaseModel):
@@ -162,6 +181,10 @@ class ElementsRequest(BaseModel):
         description="Tag matching nodes with fox-loop attributes (live selectors)",
     )
     reverse: bool = Field(False, description="Return elements in reverse document order")
+    mark: bool = Field(
+        True,
+        description="Set fox-loop attribute on DOM nodes; set false to use non-mutating nth selectors",
+    )
 
 
 class EmulateRequest(BaseModel):
@@ -174,8 +197,83 @@ class NetworkToggleRequest(BaseModel):
 
 class WaitLoadRequest(BaseModel):
     wait_until: Literal["load", "domcontentloaded", "networkidle"] = "load"
+    state: Literal["load", "domcontentloaded", "networkidle"] | None = None
     timeout: int = Field(30_000, ge=100, le=120_000)
 
 
 class WindowStateRequest(BaseModel):
     state: Literal["maximized", "minimized", "normal", "fullscreen"] = "maximized"
+
+
+class StorageSetRequest(BaseModel):
+    kind: Literal["local", "session"] = "local"
+    items: dict[str, str]
+
+
+class InitScriptRequest(BaseModel):
+    script: str = Field(max_length=200_000)
+
+
+class RouteBlockRequest(BaseModel):
+    resource_types: list[str] | None = None
+    url_patterns: list[str] | None = None
+
+
+class NetworkCaptureRequest(BaseModel):
+    enable: bool = True
+    clear: bool = False
+
+
+class WaitResponseRequest(BaseModel):
+    url_pattern: str = Field(max_length=2_000)
+    status: int | None = Field(default=None, ge=100, le=599)
+    timeout: int = Field(30_000, ge=100, le=300_000)
+    include_body: bool = False
+    max_body_chars: int = Field(50_000, ge=100, le=500_000)
+
+
+class ContextFetchRequest(BaseModel):
+    url: str
+    method: Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] = "GET"
+    headers: dict[str, str] | None = None
+    body: str | None = Field(default=None, max_length=2_000_000)
+    timeout: int = Field(30_000, ge=100, le=120_000)
+    as_base64: bool = False
+    max_chars: int = Field(200_000, ge=100, le=1_000_000)
+
+
+class WaitPopupRequest(BaseModel):
+    click_selector: str | None = None
+    timeout: int = Field(15_000, ge=100, le=120_000)
+    select: bool = True
+
+
+class SelectOptionRequest(BaseModel):
+    selector: str
+    value: str | list[str] | None = None
+    label: str | list[str] | None = None
+    index: int | list[int] | None = None
+    timeout: int = Field(10_000, ge=100, le=120_000)
+
+
+class SetCheckedRequest(BaseModel):
+    selector: str
+    checked: bool = True
+    timeout: int = Field(10_000, ge=100, le=120_000)
+    force: bool = False
+
+
+class DragDropRequest(BaseModel):
+    source: str
+    target: str
+    timeout: int = Field(10_000, ge=100, le=120_000)
+
+
+class WaitUrlRequest(BaseModel):
+    pattern: str = Field(max_length=2_000)
+    timeout: int = Field(15_000, ge=100, le=120_000)
+
+
+class ElementStateRequest(BaseModel):
+    selector: str
+    timeout: int = Field(5_000, ge=100, le=60_000)

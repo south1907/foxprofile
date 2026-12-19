@@ -16,6 +16,7 @@ import time
 from typing import Any
 
 from ...core.logging import get_logger
+from ...utils.security import sanitized_subprocess_env
 
 logger = get_logger("browser.cookies")
 
@@ -46,7 +47,7 @@ class CookieError(Exception):
 def _call_tool(
     action: str, profile_name: str, os_type: str, stdin: str = "", engine: str = "camoufox"
 ) -> dict:
-    env = os.environ.copy()
+    env = sanitized_subprocess_env()
     env["PYTHONPATH"] = _PROJECT_ROOT + (
         os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else ""
     )

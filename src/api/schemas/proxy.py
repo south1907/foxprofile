@@ -10,7 +10,7 @@ from ...services.proxy.geo_check import GeoCheckResult
 
 class ProxyCheckRequest(BaseModel):
     proxy: str
-    timeout: int | None = None
+    timeout: int | None = Field(default=None, ge=1, le=60)
 
 
 class ProxyCheckResponse(BaseModel):

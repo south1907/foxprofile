@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from ...core.config import LAUNCH_WAIT_TIMEOUT
 from ...core.logging import get_logger
-from ...services.browser.launcher import ProfileBusyError
+from ...services.browser.launcher import ProfileBusyError, TooManyBrowsersError
 from ..dependencies import get_browser_launcher, get_event_bus, get_profile_manager
 from ..helpers import require_profile
 from ..schemas.browser import (
@@ -47,8 +47,19 @@ def browser_status(
     pm: IProfileManager = Depends(get_profile_manager),
     bl: IBrowserLauncher = Depends(get_browser_launcher),
 ) -> BrowserStatusResponse:
-    require_profile(name, pm)
-    return BrowserStatusResponse(name=name, is_running=bl.is_running(name))
+    profile = require_profile(name, pm)
+    info = (
+        bl.session_info(name)
+        if hasattr(bl, "session_info")
+        else {"is_running": bl.is_running(name), "control_ready": False, "pid": None}
+    )
+    return BrowserStatusResponse(
+        name=name,
+        is_running=bool(info["is_running"]),
+        control_ready=bool(info["control_ready"]),
+        pid=info["pid"],
+        engine=profile.engine,
+    )
 
 
 @router.post(
@@ -87,6 +98,8 @@ def launch_browser(
 
     try:
         started = bl.start_thread(profile, _api_log, on_ready=_on_ready, on_stop=_on_stop)
+    except TooManyBrowsersError as e:
+        raise HTTPException(status_code=429, detail=str(e)) from e
     except ProfileBusyError as e:
         raise HTTPException(status_code=409, detail="Profile is busy") from e
     if not started:

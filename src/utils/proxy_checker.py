@@ -9,12 +9,37 @@ except ImportError:
 
 from ..core.strings import get_string
 from .proxy_parser import parse_proxy
+from .security import scrub_proxy_credentials
+
+
+def _check_socks_proxy_sync(proxy_url: str, timeout: int) -> tuple[bool, str]:
+    """Check SOCKS4/SOCKS5 proxies via requests + PySocks (resolving DNS through the proxy)."""
+    import requests
+
+    remote_url = proxy_url
+    if remote_url.startswith("socks5://"):
+        remote_url = "socks5h://" + remote_url.removeprefix("socks5://")
+    elif remote_url.startswith("socks4://"):
+        remote_url = "socks4a://" + remote_url.removeprefix("socks4://")
+    try:
+        resp = requests.get(
+            "https://httpbin.org/ip",
+            proxies={"http": remote_url, "https": remote_url},
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            return True, get_string("proxy_check_success", ip=data.get("origin", "unknown"))
+        return False, f"Proxy returned status {resp.status_code}"
+    except requests.Timeout:
+        return False, "Proxy connection timed out"
+    except requests.RequestException as e:
+        return False, f"Proxy error: {scrub_proxy_credentials(str(e))}"
+    except Exception as e:
+        return False, f"Unexpected error: {scrub_proxy_credentials(str(e))}"
 
 
 async def check_proxy(proxy_str: str, timeout: int = 10) -> tuple[bool, str]:
-    if not AIOHTTP_AVAILABLE:
-        return True, get_string("proxy_check_skipped")
-
     proxy_config = parse_proxy(proxy_str)
     if not proxy_config:
         return False, "Invalid proxy format"
@@ -24,6 +49,12 @@ async def check_proxy(proxy_str: str, timeout: int = 10) -> tuple[bool, str]:
         scheme, rest = proxy_url.split("://", 1)
         password = proxy_config.get("password", "")
         proxy_url = f"{scheme}://{proxy_config['username']}:{password}@{rest}"
+
+    if proxy_url.lower().startswith(("socks4://", "socks5://", "socks4a://", "socks5h://")):
+        return await asyncio.to_thread(_check_socks_proxy_sync, proxy_url, timeout)
+
+    if not AIOHTTP_AVAILABLE:
+        return True, get_string("proxy_check_skipped")
 
     try:
         timeout_obj = aiohttp.ClientTimeout(total=timeout)
@@ -43,9 +74,9 @@ async def check_proxy(proxy_str: str, timeout: int = 10) -> tuple[bool, str]:
     except aiohttp.ClientProxyConnectionError:
         return False, "Failed to connect to proxy"
     except aiohttp.ClientError as e:
-        return False, f"Proxy error: {e!s}"
+        return False, f"Proxy error: {scrub_proxy_credentials(str(e))}"
     except Exception as e:
-        return False, f"Unexpected error: {e!s}"
+        return False, f"Unexpected error: {scrub_proxy_credentials(str(e))}"
 
 
 def check_proxy_sync(proxy_str: str, timeout: int = 10) -> tuple[bool, str]:
@@ -55,6 +86,7 @@ def check_proxy_sync(proxy_str: str, timeout: int = 10) -> tuple[bool, str]:
         try:
             return loop.run_until_complete(check_proxy(proxy_str, timeout))
         finally:
+            asyncio.set_event_loop(None)
             loop.close()
     except Exception as e:
-        return False, f"Error checking proxy: {e!s}"
+        return False, f"Error checking proxy: {scrub_proxy_credentials(str(e))}"

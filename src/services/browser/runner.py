@@ -12,12 +12,21 @@ sys.path.insert(
 from camoufox.async_api import AsyncCamoufox
 from camoufox.virtdisplay import VirtualDisplay
 
-from src.core.config import DATA_DIR, HEADLESS, RESTORE_TABS
+from src.core.config import (
+    CAMOUFOX_ENABLE_CACHE,
+    CAMOUFOX_PIN_CPU_CORES,
+    DATA_DIR,
+    FINGERPRINT_PRESET,
+    FORCE_IPV4,
+    HEADLESS,
+    RESTORE_TABS,
+)
 from src.services.browser import control, session
 from src.services.browser import display as xvfb
 from src.services.browser.fingerprint import load_or_create
 from src.services.proxy.geo_check import requests_proxy_url
 from src.utils.proxy_parser import parse_proxy
+from src.utils.security import scrub_proxy_credentials
 
 _shutdown = asyncio.Event()
 
@@ -131,7 +140,7 @@ def exit_ip(proxy_str: str) -> str:
         # the lookup host); log it, but report something a user can act on.
         if not proxy_str or proxy_str == "None":
             raise
-        _safe_print(f"Exit IP lookup failed: {_compact_error(e, 300)}")
+        _safe_print(f"Exit IP lookup failed: {scrub_proxy_credentials(_compact_error(e, 300))}")
         parsed = parse_proxy(proxy_str)
         server = parsed["server"].split("://", 1)[-1] if parsed else "the proxy"
         raise ProxyUnreachable(f"no internet connection through proxy {server}") from e
@@ -187,6 +196,7 @@ async def run_browser(
         "os": os_type,
         "fingerprint": load_or_create(profile_dir, os_type),
         "humanize": True,
+        "enable_cache": CAMOUFOX_ENABLE_CACHE,
         "block_images": False,
         "user_data_dir": profile_dir,
         "persistent_context": True,
@@ -196,6 +206,12 @@ async def run_browser(
         "downloads_path": downloads_dir,
         **geo_overrides(timezone, locale),
     }
+    if CAMOUFOX_PIN_CPU_CORES:
+        launch_config["pin_cpu_cores"] = True
+    if FINGERPRINT_PRESET:
+        launch_config["fingerprint_preset"] = FINGERPRINT_PRESET
+    if FORCE_IPV4:
+        launch_config.setdefault("config", {})["network:ipv4Only"] = True
 
     proxy_config = parse_proxy(proxy_str)
     if proxy_config:

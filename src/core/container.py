@@ -10,7 +10,8 @@ from .logging import setup_logging
 
 class Container:
     def __init__(self) -> None:
-        setup_logging(LOG_DIR, getattr(logging, LOG_LEVEL, logging.INFO))
+        level = getattr(logging, str(LOG_LEVEL).upper(), logging.INFO)
+        setup_logging(LOG_DIR, level if isinstance(level, int) else logging.INFO)
         self._instances: dict = {}
         # The first API requests arrive on several worker threads at once; each
         # service must be built exactly once or they would hold separate state.

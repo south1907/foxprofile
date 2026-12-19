@@ -20,12 +20,15 @@ import asyncio
 import base64
 import contextlib
 import ipaddress
+import logging
 import os
 import socket
 import ssl
 from collections import deque
 from dataclasses import dataclass
 from urllib.parse import unquote, urlsplit
+
+_log = logging.getLogger("chrome_engine.proxy_bridge")
 
 _HEAD_LIMIT = 64 * 1024
 _BUFFER = 64 * 1024
@@ -317,7 +320,12 @@ class ProxyBridge:
     """Loopback HTTP proxy forwarding through an authenticated upstream proxy."""
 
     def __init__(
-        self, upstream: Upstream, host: str = "127.0.0.1", guard: PeerGuard | None = None
+        self,
+        upstream: Upstream,
+        host: str = "127.0.0.1",
+        guard: PeerGuard | None = None,
+        *,
+        strict_guard: bool | None = None,
     ) -> None:
         self.upstream = upstream
         self.host = host
@@ -325,6 +333,13 @@ class ProxyBridge:
         self.connections = 0
         self.rejected = 0
         self.guard = guard
+        if strict_guard is None:
+            strict_guard = os.getenv("FOXPROFILE_STRICT_PROXY_BRIDGE", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+        self.strict_guard = strict_guard
         # Why the guard was switched off at start-up (it could not recognise its
         # own connection), or None.
         self.guard_error: str | None = None
@@ -343,6 +358,12 @@ class ProxyBridge:
             loop = asyncio.get_running_loop()
             self.guard_error = await loop.run_in_executor(None, self.guard.self_test, self.host)
             if self.guard_error:
+                _log.warning("ProxyBridge PeerGuard self-test failed: %s", self.guard_error)
+                if self.strict_guard:
+                    await self.stop()
+                    raise RuntimeError(
+                        f"ProxyBridge PeerGuard failed in strict mode: {self.guard_error}"
+                    )
                 self.guard = None
         return self
 

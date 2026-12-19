@@ -46,3 +46,26 @@ RESTORE_TABS = _env("RESTORE_TABS", "true").strip().lower() in ("1", "true", "ye
 # Shared secret for the REST API, the web panel and the MCP server. Required
 # whenever the API listens on anything other than the loopback interface.
 API_TOKEN = _env("API_TOKEN", "")
+
+# Expose Swagger / ReDoc / OpenAPI even when API_TOKEN is configured (off by default when tokenized).
+ENABLE_DOCS = _env("ENABLE_DOCS", "false").strip().lower() in ("1", "true", "yes")
+
+# Maximum HTTP request body size accepted by the REST API (default 16 MiB).
+MAX_BODY_BYTES = int(_env("MAX_BODY_BYTES", str(16 * 1024 * 1024)))
+
+# Opt-in SSRF guard: reject loopback/private/link-local proxy targets in /proxy/check & /geo-check.
+BLOCK_PRIVATE_PROXY = _env("BLOCK_PRIVATE_PROXY", "false").strip().lower() in ("1", "true", "yes")
+
+# Maximum concurrently running browsers (0 = unlimited).
+MAX_CONCURRENT_BROWSERS = int(_env("MAX_CONCURRENT_BROWSERS", "0"))
+
+# Fail closed if the Chrome loopback ProxyBridge cannot verify PeerGuard on startup.
+STRICT_PROXY_BRIDGE = _env("STRICT_PROXY_BRIDGE", "false").strip().lower() in ("1", "true", "yes")
+
+# Camoufox antidetect tuning: keep browser cache enabled (more realistic than default disabled),
+# optionally pin CPU cores to stored fingerprint, force IPv4-only even behind dual-stack proxies,
+# or select a real-device fingerprint preset.
+CAMOUFOX_ENABLE_CACHE = _env("ENABLE_CACHE", "true").strip().lower() in ("1", "true", "yes")
+CAMOUFOX_PIN_CPU_CORES = _env("PIN_CPU_CORES", "false").strip().lower() in ("1", "true", "yes")
+FORCE_IPV4 = _env("FORCE_IPV4", "false").strip().lower() in ("1", "true", "yes")
+FINGERPRINT_PRESET = _env("FINGERPRINT_PRESET", "").strip() or None

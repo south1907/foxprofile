@@ -228,6 +228,9 @@ def compare(
     return warnings
 
 
+_GEO_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="foxprofile-geo")
+
+
 def check_geo(
     proxy: str | None,
     timezone: str | None = None,
@@ -240,31 +243,28 @@ def check_geo(
     exit IP's country, when it has launched there before.
     """
     proxies = _requests_proxies(proxy)
-    pool = ThreadPoolExecutor(max_workers=len(_SOURCES) + 1)
     deadline = time.monotonic() + _DEADLINE
 
     def remaining() -> float:
         return max(0.0, deadline - time.monotonic())
 
-    try:
-        exit_future = pool.submit(_exit_ip, proxy)
-        source_futures = {name: pool.submit(_query_source, name, proxies) for name in _SOURCES}
-        sources = []
-        for name, future in source_futures.items():
-            try:
-                sources.append(future.result(timeout=remaining()))
-            except FutureTimeout:
-                sources.append(SourceResult(name, error="timed out"))
+    exit_future = _GEO_POOL.submit(_exit_ip, proxy)
+    source_futures = {name: _GEO_POOL.submit(_query_source, name, proxies) for name in _SOURCES}
+    sources = []
+    for name, future in source_futures.items():
         try:
-            exit_ip: str | None = exit_future.result(timeout=remaining())
-            error = None
+            sources.append(future.result(timeout=remaining()))
         except FutureTimeout:
-            exit_ip, error = None, f"no answer within {_DEADLINE}s"
-        except Exception as e:
-            exit_ip, error = None, _short_error(e)
-    finally:
-        # Do not wait for a lookup stuck on a dead proxy; it ends on its own timeout.
-        pool.shutdown(wait=False, cancel_futures=True)
+            future.cancel()
+            sources.append(SourceResult(name, error="timed out"))
+    try:
+        exit_ip: str | None = exit_future.result(timeout=remaining())
+        error = None
+    except FutureTimeout:
+        exit_future.cancel()
+        exit_ip, error = None, f"no answer within {_DEADLINE}s"
+    except Exception as e:
+        exit_ip, error = None, _short_error(e)
 
     country = auto_timezone = suggested_locale = None
     if exit_ip:

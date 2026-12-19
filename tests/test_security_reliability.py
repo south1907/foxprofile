@@ -5,9 +5,9 @@ from __future__ import annotations
 import io
 import json
 import logging
-from logging.handlers import RotatingFileHandler
 import urllib.error
 import zipfile
+from logging.handlers import RotatingFileHandler
 
 import pytest
 

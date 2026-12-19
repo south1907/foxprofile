@@ -25,6 +25,7 @@ import re
 import sys
 from dataclasses import replace
 from pathlib import Path
+from random import Random
 from typing import Any
 
 from . import fetch
@@ -57,6 +58,13 @@ IGNORED_DEFAULT_ARGS = (
     # zoom-for-dsf off, which real Chrome does not and which moves screenX/Y.
     "--use-angle",
     "--enable-use-zoom-for-dsf=false",
+    # Extra Playwright 1.62 defaults not present in a user-launched Chrome.
+    "--enable-features=CDPScreenshotNewSurface",
+    "--disable-field-trial-config",
+    "--disable-background-networking",
+    "--disable-client-side-phishing-detection",
+    "--use-mock-keychain",
+    "--password-store=basic",
 )
 HEADLESS_SCREEN = (1920, 1080)
 # ANGLE backend per host OS for headless, where Playwright would leave the GPU off.
@@ -275,7 +283,7 @@ def display_args(
         scale = display.scale if display else 1
         if display:
             width, height, top = display.width, display.height, display.top_inset
-            bottom = 0
+            bottom = display.bottom_inset
         else:
             width, height = HEADLESS_SCREEN
             top, bottom = 0, WINDOWS_TASKBAR if persona.platform == "windows" else 0
@@ -336,6 +344,8 @@ class ChromeEngine:
         allow_unsupported: bool = False,
         sandbox: bool | None = None,
         restrict_bridge: bool = True,
+        geolocation: tuple[float, float] | None = None,
+        geoip_when_pinned: bool | None = None,
     ) -> None:
         if headless not in (True, False, "offscreen"):
             raise ValueError("headless must be True, False or 'offscreen'")
@@ -354,6 +364,14 @@ class ChromeEngine:
         self.sandbox = default_sandbox() if sandbox is None else sandbox
         # Serve the loopback proxy bridge only to this process and its browser.
         self.restrict_bridge = restrict_bridge
+        self._geolocation = geolocation
+        if geoip_when_pinned is None:
+            geoip_when_pinned = os.getenv("FOXPROFILE_CHROME_GEO_WHEN_PINNED", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+        self._geoip_when_pinned = geoip_when_pinned
 
         self.persona: personas.Persona | None = None
         self.geo: ExitGeo | None = None
@@ -397,7 +415,10 @@ class ChromeEngine:
                     "the profile's proxy while it is open"
                 )
 
-        if upstream and self.geoip and not (persona.timezone and persona.locale):
+        need_geo = (not (persona.timezone and persona.locale)) or (
+            self._geoip_when_pinned and self._geolocation is None
+        )
+        if upstream and self.geoip and need_geo:
             self.geo = await self._lookup_geo()
             if not persona.locale:
                 locale = remembered_locale(self.profile_dir, self.geo.country, self.geo.locale)
@@ -438,10 +459,15 @@ class ChromeEngine:
             accept_downloads=True,
             downloads_path=str(downloads_dir),
         )
-        if self.geo and self.geo.latitude is not None and self.geo.longitude is not None:
+        geo_coords: tuple[float, float] | None = self._geolocation
+        if geo_coords is None and self.geo and self.geo.latitude is not None and self.geo.longitude is not None:
+            geo_coords = (self.geo.latitude, self.geo.longitude)
+        if geo_coords is not None:
             # Only the position is emulated; sites still have to ask for permission.
+            # Derive a realistic per-seed accuracy instead of an identical 50m everywhere.
+            accuracy = Random(f"{persona.seed}:geo_accuracy").randint(25, 140)
             await self.context.set_geolocation(
-                {"latitude": self.geo.latitude, "longitude": self.geo.longitude, "accuracy": 50}
+                {"latitude": geo_coords[0], "longitude": geo_coords[1], "accuracy": accuracy}
             )
         for page in self.context.pages:
             self._watch(page)

@@ -5,6 +5,7 @@ import flet as ft
 from ...core.strings import get_string
 from ...interfaces.protocols import IBrowserLauncher, IProfileManager, IProxyService
 from ...services.browser import chrome_prefetch
+from ...services.browser.launcher import ProfileBusyError
 from ..dialogs import open_confirm_dialog, open_profile_dialog
 
 
@@ -40,9 +41,17 @@ def edit_profile(
     def on_save(
         new_name: str, new_proxy: str, new_os: str, timezone: str, locale: str, _engine: str
     ) -> str | None:
-        if new_name != original and bl.is_running(original):
-            return get_string("stop_before_rename")
-        if pm.update_profile(original, new_name, new_proxy, new_os, timezone, locale):
+        if new_name != original:
+            if bl.is_running(original):
+                return get_string("stop_before_rename")
+            try:
+                with bl.exclusive(original):
+                    ok = pm.update_profile(original, new_name, new_proxy, new_os, timezone, locale)
+            except ProfileBusyError:
+                return get_string("stop_before_rename")
+        else:
+            ok = pm.update_profile(original, new_name, new_proxy, new_os, timezone, locale)
+        if ok:
             log(get_string("updated_profile", old=original, new=new_name))
             refresh()
             return None

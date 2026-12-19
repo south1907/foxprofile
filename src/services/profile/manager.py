@@ -3,8 +3,11 @@ import json
 import os
 import pathlib
 import shutil
+import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from datetime import datetime
 
 from ...core.config import DATA_DIR, PROFILES_FILE
 from ...core.logging import get_logger
@@ -37,6 +40,41 @@ def _replace(src: pathlib.Path, dst: pathlib.Path, attempts: int = 10) -> None:
             time.sleep(0.02 * (i + 1))
 
 
+@contextlib.contextmanager
+def _interprocess_lock(target: pathlib.Path) -> Iterator[None]:
+    """Best-effort cross-process advisory file lock around profiles.json mutations."""
+    lock_path = target.parent / f".{target.name}.lock"
+    lock_path.parent.mkdir(exist_ok=True, parents=True)
+    fh = None
+    try:
+        fh = lock_path.open("a+", encoding="utf-8")
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        yield
+    except OSError:
+        yield
+    finally:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                if os.name == "nt":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                fh.close()
+
+
 class ProfileManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -58,11 +96,16 @@ class ProfileManager:
         return os.path.join(DATA_DIR, name)
 
     def _load_profiles(self) -> None:
-        if pathlib.Path(PROFILES_FILE).exists():
+        path = pathlib.Path(PROFILES_FILE)
+        if path.exists():
             try:
-                with pathlib.Path(PROFILES_FILE).open(encoding="utf-8") as f:
+                with path.open(encoding="utf-8") as f:
                     data = json.load(f)
+                    if not isinstance(data, dict):
+                        raise ValueError("profiles.json root must be an object")
                     for name, p_data in data.items():
+                        if not isinstance(p_data, dict):
+                            continue
                         if not validate_profile_name(name)[0] or p_data.get("name") != name:
                             logger.warning("Skipping profile with unsafe name: %r", name)
                             continue
@@ -81,25 +124,39 @@ class ProfileManager:
                 logger.info("Loaded %d profiles", len(self.profiles))
             except Exception as e:
                 logger.exception("Error loading profiles: %s", e)
+                backup = path.with_name(
+                    f"{path.name}.corrupt.{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                )
+                with contextlib.suppress(OSError):
+                    shutil.copy2(path, backup)
+                    logger.warning("Backed up corrupt profiles file to %s", backup)
 
     def save_profiles(self) -> None:
-        """Atomic write: write to a temp file then os.replace."""
+        """Atomic write with fsync and cross-process file lock."""
         path = pathlib.Path(PROFILES_FILE)
-        tmp = path.with_suffix(".json.tmp")
-        try:
-            tmp.write_text(
-                json.dumps(
-                    {name: p.to_dict() for name, p in self.profiles.items()},
-                    indent=4,
-                ),
-                encoding="utf-8",
-            )
-            _replace(tmp, path)
-            logger.debug("Profiles saved")
-        except Exception as e:
-            logger.exception("Error saving profiles: %s", e)
-            with contextlib.suppress(OSError):
-                tmp.unlink(missing_ok=True)
+        path.parent.mkdir(exist_ok=True, parents=True)
+        tmp = path.with_suffix(f".{os.getpid()}.json.tmp")
+        payload = json.dumps(
+            {name: p.to_dict() for name, p in self.profiles.items()},
+            indent=4,
+        )
+        with _interprocess_lock(path):
+            try:
+                with tmp.open("w", encoding="utf-8") as f:
+                    f.write(payload)
+                    f.flush()
+                    with contextlib.suppress(OSError):
+                        os.fsync(f.fileno())
+                if os.name != "nt":
+                    with contextlib.suppress(OSError):
+                        os.chmod(tmp, 0o600)
+                _replace(tmp, path)
+                logger.debug("Profiles saved")
+            except Exception as e:
+                logger.exception("Error saving profiles: %s", e)
+                with contextlib.suppress(OSError):
+                    tmp.unlink(missing_ok=True)
+                raise
 
     def add_profile(
         self,
@@ -128,7 +185,11 @@ class ProfileManager:
                 locale=locale or None,
                 engine=engine,
             )
-            self.save_profiles()
+            try:
+                self.save_profiles()
+            except Exception:
+                self.profiles.pop(name, None)
+                return False
             logger.info("Created profile: %s", name)
             return True
 
@@ -232,37 +293,56 @@ class ProfileManager:
         zip_path: str,
         overwrite: bool = False,
     ) -> tuple[bool, str]:
-        # Decide before extracting: an archive must not write into an existing
-        # profile's data unless overwriting, and an overwrite that changes the
-        # engine starts from an empty directory (the engines' data do not mix).
+        # Validate metadata and collision before doing heavy extraction outside self._lock
+        # so list_profiles / other API calls stay responsive during large ZIP imports.
         meta = read_profile_meta(zip_path) or {}
         name = meta.get("name")
         with self._lock:
-            # Case-insensitive collision check: find any existing profile whose
-            # name casefolds to the imported name so the check is consistent on
-            # all platforms (Windows/macOS case-insensitive FS, Linux sensitive).
-            existing_key = self._find_by_casefold(name) if name else None
-            if existing_key is not None:
-                if not overwrite:
-                    return False, f"Profile '{name}' already exists"
-                if (meta.get("engine") or "camoufox") != self.profiles[existing_key].engine:
-                    shutil.rmtree(self._data_path(existing_key), ignore_errors=True)
+            existing_key = self._find_by_casefold(name) if isinstance(name, str) and name else None
+            if existing_key is not None and not overwrite:
+                return False, f"Profile '{name}' already exists"
 
-            success, result = import_from_zip(zip_path, DATA_DIR)
+        pathlib.Path(DATA_DIR).mkdir(exist_ok=True, parents=True)
+        staging_parent = tempfile.mkdtemp(prefix=".stage_import_", dir=DATA_DIR)
+        try:
+            success, result = import_from_zip(zip_path, staging_parent)
             if not success:
                 return False, result
-
             profile = result
+            staged_profile_dir = pathlib.Path(staging_parent) / profile.name
 
-            # An overwrite under a different case replaces the old entry rather
-            # than leaving two names for one data directory.
-            if existing_key is not None and existing_key != profile.name:
-                old_dir = pathlib.Path(self._data_path(existing_key))
-                new_dir = pathlib.Path(self._data_path(profile.name))
-                if old_dir.exists() and not (new_dir.exists() and old_dir.samefile(new_dir)):
-                    shutil.rmtree(old_dir, ignore_errors=True)
-                del self.profiles[existing_key]
-            self.profiles[profile.name] = profile
-            self.save_profiles()
-            logger.info("Registered imported profile: %s", profile.name)
-            return True, profile.name
+            with self._lock:
+                existing_key = self._find_by_casefold(profile.name)
+                if existing_key is not None:
+                    if not overwrite:
+                        return False, f"Profile '{profile.name}' already exists"
+                    if profile.engine != self.profiles[existing_key].engine:
+                        shutil.rmtree(self._data_path(existing_key), ignore_errors=True)
+                    if existing_key != profile.name:
+                        old_dir = pathlib.Path(self._data_path(existing_key))
+                        new_dir = pathlib.Path(self._data_path(profile.name))
+                        if old_dir.exists() and not (new_dir.exists() and old_dir.samefile(new_dir)):
+                            shutil.rmtree(old_dir, ignore_errors=True)
+                        del self.profiles[existing_key]
+
+                dest_dir = pathlib.Path(self._data_path(profile.name))
+                if staged_profile_dir.exists():
+                    if not dest_dir.exists():
+                        os.replace(staged_profile_dir, dest_dir)
+                    else:
+                        for src_root, _dirs, files in os.walk(staged_profile_dir):
+                            rel_root = os.path.relpath(src_root, staged_profile_dir)
+                            dst_root = dest_dir if rel_root == "." else dest_dir / rel_root
+                            dst_root.mkdir(exist_ok=True, parents=True)
+                            for fname in files:
+                                os.replace(
+                                    os.path.join(src_root, fname),
+                                    os.path.join(str(dst_root), fname),
+                                )
+
+                self.profiles[profile.name] = profile
+                self.save_profiles()
+                logger.info("Registered imported profile: %s", profile.name)
+                return True, profile.name
+        finally:
+            shutil.rmtree(staging_parent, ignore_errors=True)

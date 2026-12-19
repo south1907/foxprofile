@@ -6,9 +6,11 @@ launch looks like a spoofed browser, so the first launch generates a
 fingerprint and every later launch reuses it from the profile's data dir.
 """
 
+import contextlib
 import json
 import os
 import pathlib
+import threading
 from typing import Any
 
 from ...core.config import FINGERPRINT_FILE
@@ -37,10 +39,19 @@ def load_or_create(profile_dir: str, os_type: str) -> dict[str, Any]:
 
     fingerprint = generate_fingerprint(os=os_type)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"os": os_type, "fingerprint": fingerprint}),
-        encoding="utf-8",
-    )
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(
+            json.dumps({"os": os_type, "fingerprint": fingerprint}),
+            encoding="utf-8",
+        )
+        if os.name != "nt":
+            with contextlib.suppress(OSError):
+                os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
     logger.info("Generated fingerprint for %s (%s)", profile_dir, os_type)
     return fingerprint
 
@@ -59,13 +70,17 @@ def reset(profile_dir: str) -> bool:
     removed = False
     for name in IDENTITY_FILES:
         path = pathlib.Path(profile_dir) / name
+        with _summary_lock:
+            _summary_cache.pop(str(path), None)
         if path.exists():
             path.unlink()
             removed = True
     return removed
 
 
+_summary_lock = threading.Lock()
 _summary_cache: dict[str, tuple[float, dict[str, Any] | None]] = {}
+_SUMMARY_CACHE_MAX = 1024
 
 
 def summary(profile_dir: str) -> dict[str, Any] | None:
@@ -79,16 +94,22 @@ def summary(profile_dir: str) -> dict[str, Any] | None:
     if not path.exists():
         path = pathlib.Path(profile_dir) / CHROME_PERSONA_FILE
         reader = _read_chrome_summary
+    key = str(path)
     try:
         mtime = path.stat().st_mtime
     except OSError:
-        _summary_cache.pop(str(path), None)
+        with _summary_lock:
+            _summary_cache.pop(key, None)
         return None
-    cached = _summary_cache.get(str(path))
-    if cached and cached[0] == mtime:
-        return cached[1]
+    with _summary_lock:
+        cached = _summary_cache.get(key)
+        if cached and cached[0] == mtime:
+            return cached[1]
     result = reader(path)
-    _summary_cache[str(path)] = (mtime, result)
+    with _summary_lock:
+        if len(_summary_cache) >= _SUMMARY_CACHE_MAX:
+            _summary_cache.clear()
+        _summary_cache[key] = (mtime, result)
     return result
 
 
@@ -116,11 +137,11 @@ def _read_chrome_summary(path: pathlib.Path) -> dict[str, Any] | None:
     except (OSError, ValueError):
         return None
     platform = data.get("platform")
+    w, h = data.get("screen_width"), data.get("screen_height")
+    screen = f"{w}x{h}" if isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0 else None
     return {
         "os": platform,
         "platform": _NAVIGATOR_PLATFORM.get(platform),
-        # The Chrome engine sets the screen only when headless; headed it is the
-        # real monitor, so there is no stored value to report.
-        "screen": None,
+        "screen": screen,
         "hardware_concurrency": data.get("hardware_concurrency"),
     }

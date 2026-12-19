@@ -1,3 +1,4 @@
+import contextlib
 import os
 import pathlib
 import subprocess
@@ -6,6 +7,7 @@ from collections.abc import Callable
 
 from ...core.logging import get_logger
 from ...models.profile import Profile
+from ...utils.security import sanitized_subprocess_env
 from . import display
 
 logger = get_logger("browser.process")
@@ -41,7 +43,7 @@ def spawn_browser(profile: Profile) -> subprocess.Popen:
     Passes the proxy via environment variable instead of CLI argv so proxy
     credentials are never exposed in process command-line listings.
     """
-    env = os.environ.copy()
+    env = sanitized_subprocess_env()
     existing_pythonpath = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = _PROJECT_ROOT + (
         os.pathsep + existing_pythonpath if existing_pythonpath else ""
@@ -82,6 +84,43 @@ def _kill_windows_tree(pid: int) -> bool:
         return False
 
 
+def _terminate_posix_tree(proc: subprocess.Popen, name: str, timeout: int) -> None:
+    """Terminate a POSIX runner and all of its descendant browser/driver processes via psutil."""
+    pid = getattr(proc, "pid", 0)
+    descendants: list = []
+    if pid:
+        try:
+            import psutil
+
+            parent = psutil.Process(pid)
+            descendants = parent.children(recursive=True)
+        except Exception:
+            descendants = []
+
+    proc.terminate()
+    for child in descendants:
+        with contextlib.suppress(Exception):
+            child.terminate()
+
+    try:
+        proc.wait(timeout=timeout)
+        logger.info("Browser %s terminated gracefully", name)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=1)
+        logger.warning("Browser %s force killed after timeout", name)
+
+    # Ensure no orphaned Playwright Node driver or browser children linger after the runner exits.
+    if descendants:
+        with contextlib.suppress(Exception):
+            import psutil
+
+            _, alive = psutil.wait_procs(descendants, timeout=1.0)
+            for child in alive:
+                with contextlib.suppress(Exception):
+                    child.kill()
+
+
 def terminate(
     proc: subprocess.Popen,
     name: str,
@@ -113,14 +152,7 @@ def terminate(
                 proc.wait(timeout=1)
             logger.info("Browser %s process tree terminated", name)
         else:
-            proc.terminate()
-            try:
-                proc.wait(timeout=timeout)
-                logger.info("Browser %s terminated gracefully", name)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=1)
-                logger.warning("Browser %s force killed after timeout", name)
+            _terminate_posix_tree(proc, name, timeout)
     except Exception as e:
         logger.exception("Error terminating browser %s: %s", name, e)
     finally:
@@ -139,8 +171,11 @@ def wait_for_exit(
     notify_stopped: Callable[[], None],
 ) -> None:
     """Block until the process exits, then fire the callback."""
+    returncode: int | None = None
     try:
-        proc.wait()
+        returncode = proc.wait()
+        if returncode not in (None, 0):
+            logger.warning("Browser runner for %s exited with code %s", name, returncode)
     except Exception as e:
         logger.exception("Wait error for profile %s: %s", name, e)
     finally:

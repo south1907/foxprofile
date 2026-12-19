@@ -12,6 +12,9 @@ import socket
 from fastapi import HTTPException, Request
 
 from ..core.config import API_TOKEN
+from ..core.logging import get_logger
+
+logger = get_logger("api.auth")
 
 
 def _presented_token(request: Request) -> str:
@@ -26,6 +29,13 @@ def require_token(request: Request) -> None:
     if not API_TOKEN:
         return
     if not secrets.compare_digest(_presented_token(request), API_TOKEN):
+        client = request.client.host if request.client else "unknown"
+        logger.warning(
+            "Rejected unauthorized request %s %s from %s",
+            request.method,
+            request.url.path,
+            client,
+        )
         raise HTTPException(
             status_code=401,
             detail="Missing or invalid API token",

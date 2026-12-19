@@ -39,15 +39,19 @@ def main() -> None:
     from src.api.app import create_app
     from src.api.auth import check_bind_safety
     from src.core.about import SUPPORT_URL
-    from src.core.config import API_HOST, API_PORT, API_TOKEN
+    from src.core.config import API_HOST, API_PORT, API_TOKEN, DATA_DIR
     from src.core.container import Container
     from src.core.logging import get_logger
+    from src.services.browser.registry import reap_orphan_runners
 
     host = args.host or API_HOST
     port = args.port or API_PORT
     check_bind_safety(host, API_TOKEN)
 
     container = Container()
+    reaped = reap_orphan_runners(DATA_DIR)
+    if reaped:
+        get_logger("server").warning("Reaped %d orphaned browser runner(s) on startup", reaped)
     app = create_app(container, self_url=f"http://127.0.0.1:{port}")
     logger = get_logger("server")
     logger.info("FoxProfile server on http://%s:%s (panel at /)", host, port)
